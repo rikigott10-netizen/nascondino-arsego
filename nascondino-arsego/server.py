@@ -640,6 +640,7 @@ async def game_loop():
                     room.match_ends_at = now + room.settings.match_duration_min * 60
                     room.next_shrink_at = now + room.settings.shrink_interval_min * 60
                     room.last_ping_at = now
+                    room.last_survival_tick_at = now
                     room.shrink_warned = False
                     room.drop = None
                     room.next_drop_at = now + 90  # first drop after 1.5 min if enabled
@@ -739,7 +740,7 @@ async def game_loop():
                             }
                             for p in room.players.values():
                                 p.flash_start_steps = p.steps
-                            room.add_event(f"⚡ SFIDA LAMPO: fai {target_steps} passi in 60s (+80 pt)!", "quest")
+                            room.add_event(f"⚡ SFIDA LAMPO: percorri {target_steps}m reali in 60s (+80 pt)!", "quest")
                             changed = True
 
             if changed:
@@ -800,7 +801,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                         role = "seeker" if room.phase == "playing" else "hider"
                     else:
                         role = "hider"
-                    player = Player(id=player_id, name=name, role=role, is_host=False, ws=ws)
+                    player = Player(id=player_id, name=name, role=role, initial_role=role, is_host=False, ws=ws)
                     room.players[player_id] = player
                     room.add_event(f"👋 {name} è entrato nella partita.", "info")
 
@@ -821,6 +822,8 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     current_room.current_radius = float(s.initial_radius)
                 if "min_radius" in data:
                     s.min_radius = max(15, min(500, int(data["min_radius"])))
+                if s.min_radius > s.initial_radius:
+                    s.min_radius = s.initial_radius
                 if "match_duration_min" in data:
                     s.match_duration_min = max(3, min(120, int(data["match_duration_min"])))
                 if "hide_time_sec" in data:
@@ -977,6 +980,8 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                             p.decoy_until += delta
                         if p.ping_at > 0:
                             p.ping_at += delta
+                        if p.anchor_at > 0:
+                            p.anchor_at += delta
                         for k in list(p.cooldowns.keys()):
                             p.cooldowns[k] += delta
                     current_room.add_event(f"▶️ Partita RIPRESA da {current_player.name}!", "alert")
@@ -1023,7 +1028,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 is_out = dist > current_room.current_radius
                 current_player.out_of_zone = is_out
 
-                if current_room.phase == "playing" and current_player.role == "hider" and not current_player.caught:
+                if current_room.phase == "playing" and not current_room.paused and current_player.role == "hider" and not current_player.caught:
                     if not was_out and is_out:
                         if current_player.zone_shield_until <= now:
                             current_room.add_event(
@@ -1037,6 +1042,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 # Check golden drop pickup (optional)
                 if (
                     current_room.settings.enable_drops
+                    and not current_room.paused
                     and current_room.drop is not None
                     and current_room.phase == "playing"
                     and current_player.role == "hider"
@@ -1065,8 +1071,8 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                         if haversine_m(last_pt[0], last_pt[1], current_player.lat, current_player.lng) >= 8.0:
                             current_player.trail.append([round(current_player.lat, 6), round(current_player.lng, 6)])
 
-                # Server-verified anti-drift GPS real meters & points (1m = 1 pt on foot, 3m = 1 pt on bike)
-                if current_room.phase in ("hiding", "playing") and not current_player.caught:
+                # Server-verified anti-drift GPS real meters & points (1 pt every 50m)
+                if current_room.phase in ("hiding", "playing") and not current_room.paused and not current_player.caught:
                     acc_val = current_player.accuracy if current_player.accuracy is not None else 999.0
                     # Only count distance when GPS accuracy is genuinely good (<= 25m)
                     if acc_val <= 25.0:
@@ -1130,6 +1136,9 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
 
             elif action == "use_ability" and current_room and current_player:
                 if current_room.phase != "playing" or current_player.caught:
+                    continue
+                if current_room.paused:
+                    await send_json(ws, {"type": "toast", "message": "⏸️ Partita in pausa!"})
                     continue
                 ability_id = data.get("ability_id")
                 cfg = ABILITY_CONFIG.get(ability_id)
@@ -1270,7 +1279,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 await broadcast_room(current_room)
 
             elif action == "gift_points" and current_room and current_player:
-                if current_room.phase != "playing" or current_player.role != "hider" or current_player.caught:
+                if current_room.phase != "playing" or current_room.paused or current_player.role != "hider" or current_player.caught:
                     continue
                 target_id = data.get("target_id")
                 amount = int(data.get("amount") or 50)
@@ -1300,7 +1309,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 await broadcast_room(current_room)
 
             elif action == "catch_player" and current_room and current_player:
-                if current_room.phase not in ("hiding", "playing"):
+                if current_room.phase not in ("hiding", "playing") or current_room.paused:
                     continue
                 target_id = data.get("target_id")
                 target = current_room.players.get(target_id)
