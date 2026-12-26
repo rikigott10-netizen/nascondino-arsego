@@ -1020,7 +1020,6 @@ function renderDrawerContent(force = false) {
 
       <h4 style="margin-top:6px;">🎮 Modalità Extra (tutte OFF di default)</h4>
       ${[
-        ["enable_decoy", "🎭 Falso Segnale (Decoy)", "Abilità da 90 pt: piazza un finto puntino vicino a te per confondere i cercatori per 30s."],
         ["enable_flash_quests", "⚡ Sfida Lampo", "Ogni pochi minuti compare una mini-quest a tempo (es. 50 passi in 60s) con +80 pt bonus."],
         ["enable_quick_chat", "💬 Messaggi Rapidi", "Aggiunge pulsanti rapidi nella scheda Eventi per avvisare gli amici senza aprire WhatsApp."],
         ["enable_infection", "🧟 Modalità Infezione", "Quando un nascondino viene catturato diventa un Cercatore e aiuta a prendere gli altri!"],
