@@ -188,7 +188,17 @@ function initMap() {
   const map = L.map("map", {
     zoomControl: false,
     attributionControl: false,
+    dragging: true,
+    touchZoom: true,
+    scrollWheelZoom: true,
+    doubleClickZoom: true,
+    boxZoom: true,
+    bounceAtZoomLimits: false,
   }).setView(ARSEGO_COORDS, 16);
+
+  // Ensure Leaflet recalculates container size properly on mobile/resize
+  setTimeout(() => map.invalidateSize(), 150);
+  window.addEventListener("resize", () => map.invalidateSize());
 
   state.osmLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 19,
@@ -676,23 +686,32 @@ function renderDrawerContent() {
       })
       .join("");
   } else if (state.activeTab === "settings") {
-    title.textContent = "⚙️ Zona Arsego & Regole";
+    title.textContent = "⚙️ Zona & Regole";
     const s = gs.room.settings;
     const dis = gs.self.is_host && gs.room.phase === "lobby" ? "" : "disabled";
     body.innerHTML = `
+      <div class="card setting-row">
+        <label>📍 Cambia Paese / Città (default: Arsego)</label>
+        <div style="display:flex;gap:8px;">
+          <input id="place-search-input" type="text" placeholder="Es. Camposampiero, Padova, Piazza..." ${dis} style="padding:10px 12px;font-size:0.9rem;" />
+          <button class="btn btn-primary btn-sm" ${dis} onclick="searchPlace()">Cerca</button>
+        </div>
+        <div id="place-search-results" style="display:flex;flex-direction:column;gap:6px;margin-top:4px;"></div>
+        ${
+          !dis
+            ? `<div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;">
+                <button class="btn btn-secondary btn-sm" onclick="centerZoneOnArsego()">🏘️ Arsego (default)</button>
+                <button class="btn btn-secondary btn-sm" onclick="centerZoneOnMe()">📍 Centra su di me</button>
+               </div>`
+            : `<p class="muted">Solo l'host in lobby può cambiare la zona.</p>`
+        }
+      </div>
+
       <div class="card setting-row">
         <label>Raggio Iniziale Zona <span>${s.initial_radius}m</span></label>
         <input type="range" min="50" max="2000" step="25" value="${s.initial_radius}" ${dis}
           oninput="this.previousElementSibling.querySelector('span').textContent=this.value+'m'"
           onchange="updateSetting('initial_radius', this.value)" />
-        ${
-          !dis
-            ? `<div style="display:flex;gap:8px;margin-top:6px;">
-                <button class="btn btn-secondary btn-sm" onclick="centerZoneOnArsego()">🏘️ Centra su Arsego</button>
-                <button class="btn btn-secondary btn-sm" onclick="centerZoneOnMe()">📍 Centra su di me</button>
-               </div>`
-            : `<p class="muted">Solo l'host in lobby può modificare la zona.</p>`
-        }
       </div>
 
       <div class="card setting-row">
@@ -794,6 +813,51 @@ window.updateSetting = (key, value) => {
 window.centerZoneOnArsego = () => {
   sendWS({ action: "update_settings", center_lat: ARSEGO_COORDS[0], center_lng: ARSEGO_COORDS[1] });
   state.map.setView(ARSEGO_COORDS, 16);
+  showToast("🏘️ Zona riportata su Arsego!");
+};
+
+window.searchPlace = async () => {
+  const input = $("place-search-input");
+  const resultsEl = $("place-search-results");
+  if (!input || !resultsEl) return;
+  const query = input.value.trim();
+  if (!query) return showToast("Scrivi il nome di un paese o indirizzo.");
+
+  resultsEl.innerHTML = `<div class="muted">🔍 Ricerca in corso...</div>`;
+  try {
+    const url = `https://nominatim.openstreetmap.org/search?format=json&limit=4&countrycodes=it&q=${encodeURIComponent(query)}`;
+    const res = await fetch(url, { headers: { "Accept-Language": "it" } });
+    let items = await res.json();
+    // Fallback global search if no Italian result found
+    if (!items.length) {
+      const globalUrl = `https://nominatim.openstreetmap.org/search?format=json&limit=4&q=${encodeURIComponent(query)}`;
+      const res2 = await fetch(globalUrl, { headers: { "Accept-Language": "it" } });
+      items = await res2.json();
+    }
+    if (!items.length) {
+      resultsEl.innerHTML = `<div class="muted">Nessun risultato trovato per "${escapeHtml(query)}".</div>`;
+      return;
+    }
+    resultsEl.innerHTML = items
+      .map(
+        (it) => `
+        <button class="btn btn-secondary btn-sm" style="justify-content:flex-start;text-align:left;font-weight:600;"
+          onclick="selectPlace(${parseFloat(it.lat)}, ${parseFloat(it.lon)}, '${escapeHtml(it.display_name).replace(/'/g, "")}')">
+          📍 ${escapeHtml(it.display_name.split(",").slice(0, 3).join(", "))}
+        </button>`
+      )
+      .join("");
+  } catch (e) {
+    resultsEl.innerHTML = `<div class="muted">Errore nella ricerca. Riprova.</div>`;
+  }
+};
+
+window.selectPlace = (lat, lng, label) => {
+  sendWS({ action: "update_settings", center_lat: lat, center_lng: lng });
+  state.map.setView([lat, lng], 16);
+  const resultsEl = $("place-search-results");
+  if (resultsEl) resultsEl.innerHTML = "";
+  showToast(`📍 Zona spostata a: ${label.split(",")[0]}`);
 };
 
 window.centerZoneOnMe = () => {

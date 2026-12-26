@@ -241,6 +241,12 @@ input:focus {
   inset: 0;
   z-index: 1;
   background: #0f172a;
+  touch-action: none;
+  cursor: grab;
+}
+
+#map:active {
+  cursor: grabbing;
 }
 
 /* TOP HUD */
