@@ -1310,7 +1310,7 @@ function renderDrawerContent(force = false) {
 
   // Never wipe the settings form while the user is typing or viewing search results
   if (state.activeTab === "settings") {
-    const key = `${gs.room.phase}-${gs.self.is_host}`;
+    const key = `${gs.room.phase}-${gs.self.is_host}-${gs.room.paused}-${gs.room.settings.movement_mode}`;
     const alreadyBuilt = state.renderedTab === "settings" && state.renderedSettingsKey === key && $("place-search-input");
     if (!force && alreadyBuilt) {
       return;
@@ -1595,7 +1595,7 @@ function renderDrawerContent(force = false) {
             ${gs.room.quick_messages
               .map(
                 (m) =>
-                  `<button class="btn btn-secondary btn-sm" onclick="sendQuickMsg('${escapeHtml(m)}')">${escapeHtml(m)}</button>`
+                  `<button class="btn btn-secondary btn-sm" onclick="sendQuickMsg('${escapeHtml(m).replace(/'/g, "")}')">${escapeHtml(m)}</button>`
               )
               .join("")}
           </div>
