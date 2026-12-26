@@ -143,6 +143,7 @@ class Player:
     id: str
     name: str
     role: str = "hider"  # "hider" | "seeker"
+    initial_role: str = "hider"
     is_host: bool = False
     connected: bool = True
     caught: bool = False
@@ -183,6 +184,7 @@ class Player:
     ws: Optional[web.WebSocketResponse] = field(default=None, repr=False)
 
     def reset_for_match(self):
+        self.initial_role = self.role
         self.caught = False
         self.ping_lat = self.lat
         self.ping_lng = self.lng
@@ -260,6 +262,15 @@ class Room:
     next_flash_at: float = 0.0
     fog_until: float = 0.0
     clues: List[dict] = field(default_factory=list)  # {"id", "lat", "lng", "radius", "label", "expires_at"}
+    # Pause state
+    paused: bool = False
+    paused_at: float = 0.0
+    # Room afternoon win history (persists across reset_lobby!)
+    rounds_played: int = 0
+    hider_wins: int = 0
+    seeker_wins: int = 0
+    wins_by_player: Dict[str, dict] = field(default_factory=dict)  # pid -> {"name": str, "wins": int}
+    round_history: List[dict] = field(default_factory=list)        # [{"round": int, "winner": str, "mvp": str}]
 
     def add_event(self, text: str, kind: str = "info"):
         self.events.append({
@@ -335,6 +346,7 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             lng = p.ping_lng
             pos_mode = "ping"
 
+        is_out_visible = p.out_of_zone and (is_self or viewer.role != "seeker" or not is_shielded)
         players_view.append({
             "id": p.id,
             "name": p.name,
@@ -348,7 +360,7 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             "pos_mode": pos_mode,
             "ping_age": round(now - p.ping_at) if p.ping_at else None,
             "ping_at": p.ping_at if (show_ping and p.ping_at) else None,
-            "out_of_zone": p.out_of_zone,
+            "out_of_zone": is_out_visible,
             "is_ghost": is_ghost,
             "ghost_remaining": max(0, round(p.ghost_until - now)),
             "is_revealed": is_revealed,
@@ -488,6 +500,19 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             "stats": stats_view,
             "trails": trails_view,
             "fog_remaining": max(0, round(room.fog_until - now)) if room.phase == "playing" else 0,
+            "paused": room.paused,
+            "paused_at": room.paused_at,
+            "history": {
+                "rounds_played": room.rounds_played,
+                "hider_wins": room.hider_wins,
+                "seeker_wins": room.seeker_wins,
+                "wins_by_player": sorted(
+                    room.wins_by_player.values(),
+                    key=lambda x: x["wins"],
+                    reverse=True,
+                ),
+                "rounds": room.round_history[-8:],
+            },
         },
         "self": {
             "id": viewer.id,
@@ -541,6 +566,33 @@ def evaluate_quests(room: Room, player: Player, now: float):
             room.add_event(f"🏆 {player.name} ha completato '{q['title']}' (+{q['reward']} pt)!", "quest")
 
 
+def record_round_result(room: Room, winner: str):
+    room.rounds_played += 1
+    if winner == "hiders":
+        room.hider_wins += 1
+    else:
+        room.seeker_wins += 1
+    winning_role = "hider" if winner == "hiders" else "seeker"
+    mvp_name = ""
+    best_score = -1
+    for p in room.players.values():
+        score = p.steps + p.abilities_used * 60 + p.catches * 120 + p.drops_collected * 80
+        if score > best_score:
+            best_score = score
+            mvp_name = p.name
+        if p.initial_role == winning_role:
+            entry = room.wins_by_player.setdefault(p.id, {"name": p.name, "wins": 0})
+            entry["name"] = p.name
+            entry["wins"] += 1
+    room.round_history.append({
+        "round": room.rounds_played,
+        "winner": winner,
+        "mvp": mvp_name,
+    })
+    if len(room.round_history) > 10:
+        room.round_history = room.round_history[-10:]
+
+
 def check_victory(room: Room):
     if room.phase not in ("hiding", "playing"):
         return
@@ -548,12 +600,14 @@ def check_victory(room: Room):
     alive_hiders = [p for p in hiders if not p.caught]
     if not alive_hiders:
         room.phase = "ended"
+        room.paused = False
         room.winner = "seekers"
         room.end_reason = (
             "Tutti i nascondini sono stati infettati!"
             if room.settings.enable_infection
             else "Tutti i nascondini sono stati catturati!"
         )
+        record_round_result(room, "seekers")
         room.add_event(
             "🧟 Tutti infettati! Vincono i Cercatori!"
             if room.settings.enable_infection
@@ -566,7 +620,16 @@ async def game_loop():
     while True:
         await asyncio.sleep(1.0)
         now = time.time()
+        # Clean up dead empty rooms older than 2 hours
+        for code in list(ROOMS.keys()):
+            rm = ROOMS[code]
+            if not any(p.connected for p in rm.players.values()):
+                last_act = max([p.last_pos_at for p in rm.players.values()] + [rm.phase_started_at, rm.match_started_at, 0.0])
+                if last_act > 0 and (now - last_act) > 7200:
+                    ROOMS.pop(code, None)
         for room in list(ROOMS.values()):
+            if room.paused:
+                continue
             changed = False
 
             if room.phase == "hiding":
@@ -595,8 +658,10 @@ async def game_loop():
                 # Check match timer
                 if now >= room.match_ends_at:
                     room.phase = "ended"
+                    room.paused = False
                     room.winner = "hiders"
                     room.end_reason = "Tempo scaduto! I nascondini hanno resistito."
+                    record_round_result(room, "hiders")
                     room.add_event("🎉 Tempo scaduto! Vincono i Nascondini!", "win")
                     changed = True
                 else:
@@ -834,6 +899,8 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 current_room.flash_quest = None
                 current_room.fog_until = 0.0
                 current_room.clues = []
+                current_room.paused = False
+                current_room.paused_at = 0.0
                 for p in current_room.players.values():
                     p.reset_for_match()
                 current_room.add_event(
@@ -849,9 +916,70 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 current_room.current_radius = float(current_room.settings.initial_radius)
                 current_room.winner = None
                 current_room.end_reason = ""
+                current_room.drop = None
+                current_room.flash_quest = None
+                current_room.fog_until = 0.0
+                current_room.clues = []
+                current_room.paused = False
+                current_room.paused_at = 0.0
                 for p in current_room.players.values():
                     p.reset_for_match()
                 current_room.add_event("🔄 Tornati in lobby.", "info")
+                await broadcast_room(current_room)
+
+            elif action == "toggle_pause" and current_room and current_player:
+                if not current_player.is_host or current_room.phase not in ("hiding", "playing"):
+                    continue
+                now = time.time()
+                if not current_room.paused:
+                    current_room.paused = True
+                    current_room.paused_at = now
+                    current_room.add_event(f"⏸️ Partita messa in PAUSA da {current_player.name}.", "warn")
+                else:
+                    delta = max(0.0, now - current_room.paused_at)
+                    current_room.paused = False
+                    current_room.paused_at = 0.0
+                    # Shift every active timestamp forward so zero seconds are lost
+                    if current_room.phase_started_at:
+                        current_room.phase_started_at += delta
+                    if current_room.match_started_at:
+                        current_room.match_started_at += delta
+                    if current_room.match_ends_at:
+                        current_room.match_ends_at += delta
+                    if current_room.next_shrink_at:
+                        current_room.next_shrink_at += delta
+                    if current_room.last_ping_at:
+                        current_room.last_ping_at += delta
+                    if current_room.last_survival_tick_at:
+                        current_room.last_survival_tick_at += delta
+                    if current_room.next_drop_at:
+                        current_room.next_drop_at += delta
+                    if current_room.next_flash_at:
+                        current_room.next_flash_at += delta
+                    if current_room.fog_until > 0:
+                        current_room.fog_until += delta
+                    if current_room.flash_quest:
+                        current_room.flash_quest["ends_at"] += delta
+                    for c in current_room.clues:
+                        c["expires_at"] += delta
+                    for p in current_room.players.values():
+                        if p.ghost_until > 0:
+                            p.ghost_until += delta
+                        if p.revealed_until > 0:
+                            p.revealed_until += delta
+                        if p.radar_until > 0:
+                            p.radar_until += delta
+                        if p.turbo_until > 0:
+                            p.turbo_until += delta
+                        if p.zone_shield_until > 0:
+                            p.zone_shield_until += delta
+                        if p.decoy_until > 0:
+                            p.decoy_until += delta
+                        if p.ping_at > 0:
+                            p.ping_at += delta
+                        for k in list(p.cooldowns.keys()):
+                            p.cooldowns[k] += delta
+                    current_room.add_event(f"▶️ Partita RIPRESA da {current_player.name}!", "alert")
                 await broadcast_room(current_room)
 
             elif action == "reset_points" and current_room and current_player:
@@ -897,12 +1025,14 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
 
                 if current_room.phase == "playing" and current_player.role == "hider" and not current_player.caught:
                     if not was_out and is_out:
-                        current_room.add_event(
-                            f"🚨 {current_player.name} è FUORI DALLA SAFE ZONE! Posizione visibile!",
-                            "danger",
-                        )
+                        if current_player.zone_shield_until <= now:
+                            current_room.add_event(
+                                f"🚨 {current_player.name} è FUORI DALLA SAFE ZONE! Posizione visibile!",
+                                "danger",
+                            )
                     elif was_out and not is_out:
-                        current_room.add_event(f"✅ {current_player.name} è rientrato nella safe zone.", "info")
+                        if current_player.zone_shield_until <= now:
+                            current_room.add_event(f"✅ {current_player.name} è rientrato nella safe zone.", "info")
 
                 # Check golden drop pickup (optional)
                 if (
