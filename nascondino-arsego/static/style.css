@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0b111e;
   --surface: rgba(17, 25, 40, 0.92);
   --surface-solid: #111928;
@@ -24,10 +25,12 @@
 html, body {
   width: 100%;
   height: 100%;
+  height: 100dvh;
   font-family: 'Inter', system-ui, -apple-system, sans-serif;
   background: var(--bg);
   color: var(--text);
   overflow: hidden;
+  overscroll-behavior: none;
 }
 
 .hidden {
@@ -62,6 +65,7 @@ html, body {
   border-radius: 20px;
   padding: 28px 22px;
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  -webkit-backdrop-filter: blur(16px);
   backdrop-filter: blur(16px);
 }
 
@@ -413,7 +417,7 @@ input:focus {
 .map-controls {
   position: absolute;
   right: 12px;
-  bottom: 84px;
+  bottom: calc(84px + env(safe-area-inset-bottom, 0px));
   z-index: 450;
   display: flex;
   flex-direction: column;
@@ -441,12 +445,13 @@ input:focus {
   position: absolute;
   left: 12px;
   right: 68px;
-  bottom: 80px;
+  bottom: calc(80px + env(safe-area-inset-bottom, 0px));
   z-index: 450;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 10px 12px;
+  -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
 }
 
@@ -468,12 +473,15 @@ input:focus {
   right: 16px;
   top: 50%;
   transform: translateY(-50%);
+  max-height: 82vh;
+  overflow-y: auto;
   z-index: 650;
   background: var(--surface);
   border: 2px solid var(--primary);
   border-radius: 18px;
   padding: 22px;
   text-align: center;
+  -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
   box-shadow: 0 20px 50px rgba(0,0,0,0.65);
 }
@@ -488,7 +496,7 @@ input:focus {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: 66px;
+  bottom: calc(66px + env(safe-area-inset-bottom, 0px));
   max-height: 68vh;
   z-index: 600;
   background: var(--surface-solid);
@@ -522,6 +530,9 @@ input:focus {
 .drawer-body {
   padding: 14px 18px 20px;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -598,7 +609,8 @@ input[type="range"] {
   left: 0;
   right: 0;
   bottom: 0;
-  height: 66px;
+  height: calc(66px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   z-index: 620;
   background: var(--surface-solid);
   border-top: 1px solid var(--border);
@@ -663,7 +675,7 @@ input[type="range"] {
 /* TOAST */
 .toast {
   position: fixed;
-  top: 130px;
+  bottom: calc(82px + env(safe-area-inset-bottom, 0px));
   left: 50%;
   transform: translateX(-50%);
   z-index: 1000;
@@ -673,6 +685,8 @@ input[type="range"] {
   border-radius: 999px;
   font-size: 0.85rem;
   font-weight: 600;
+  max-width: calc(100vw - 24px);
+  text-align: center;
   box-shadow: 0 10px 25px rgba(0,0,0,0.5);
   pointer-events: none;
 }
@@ -735,6 +749,7 @@ input[type="range"] {
   inset: 0;
   z-index: 300;
   background: radial-gradient(circle at center, rgba(30, 41, 59, 0.88) 0%, rgba(11, 17, 30, 0.96) 100%);
+  -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
   display: flex;
   align-items: center;
@@ -888,4 +903,31 @@ input[type="range"] {
   font-weight: 700;
   white-space: nowrap;
   border: 1px solid rgba(255,255,255,0.2);
+}
+
+/* Narrow phone responsive polish (Android 360px / iPhone SE) */
+@media (max-width: 390px) {
+  .pill {
+    padding: 5px 8px;
+    font-size: 0.72rem;
+    gap: 4px;
+  }
+  .hud-timers {
+    padding: 6px 6px;
+  }
+  .stat-label {
+    font-size: 0.55rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+  .stat-val {
+    font-size: 0.8rem;
+  }
+  .fab {
+    width: 40px;
+    height: 40px;
+    font-size: 1.05rem;
+  }
 }

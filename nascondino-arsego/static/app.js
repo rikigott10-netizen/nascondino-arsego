@@ -1,18 +1,33 @@
 const ARSEGO_COORDS = [45.5401, 11.8781];
 
+function safeStorageGet(store, key) {
+  try { return store.getItem(key); } catch (_) { return null; }
+}
+function safeStorageSet(store, key, val) {
+  try { store.setItem(key, val); } catch (_) {}
+}
+function safeStorageRemove(store, key) {
+  try { store.removeItem(key); } catch (_) {}
+}
+
 const state = {
   ws: null,
-  playerId: localStorage.getItem("na_player_id") || null,
-  roomCode: localStorage.getItem("na_room_code") || sessionStorage.getItem("na_room_code") || null,
-  playerName: localStorage.getItem("na_player_name") || "",
+  reconnectTimer: null,
+  playerId: safeStorageGet(localStorage, "na_player_id") || null,
+  roomCode: safeStorageGet(localStorage, "na_room_code") || safeStorageGet(sessionStorage, "na_room_code") || null,
+  playerName: safeStorageGet(localStorage, "na_player_name") || "",
+  autoRejoining: false,
   gameState: null,
   serverOffset: 0,
   lastTimerSig: "",
   activeTab: "map",
   renderedTab: null,
   renderedSettingsKey: null,
+  drawerPressed: false,
+  drawerNeedsRefresh: false,
+  lastDrawerHtml: "",
   isSatellite: true,
-  soundEnabled: localStorage.getItem("na_sound") !== "0",
+  soundEnabled: safeStorageGet(localStorage, "na_sound") !== "0",
   audioCtx: null,
   seenEventIds: new Set(),
   eventsInitialized: false,
@@ -178,12 +193,19 @@ function playSirenBlast(fromName, durationSec = 4) {
 
 function fallbackWebAudioSiren(durationSec = 4) {
   try {
+    if (!state.audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) state.audioCtx = new AC();
+    }
     const ctx = state.audioCtx;
     if (!ctx) return;
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = "sawtooth";
-    gain.gain.setValueAtTime(0.45, ctx.currentTime);
+    gain.gain.setValueAtTime(0.75, ctx.currentTime);
     const steps = Math.max(4, durationSec * 4);
     for (let i = 0; i < steps; i++) {
       osc.frequency.setValueAtTime(i % 2 === 0 ? 880 : 1320, ctx.currentTime + i * 0.25);
@@ -205,7 +227,10 @@ function playTone(freqs, duration = 0.14, type = "sine", vol = 0.18) {
     if (!ctx) return;
     let start = ctx.currentTime;
     for (const f of freqs) {
-      const osc = ctx.createOscillator();
+      if (ctx && ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = type;
       osc.frequency.setValueAtTime(f, start);
@@ -284,26 +309,44 @@ function bearingText(lat1, lng1, lat2, lng2) {
 
 // WebSocket Connection
 function connectWS(onOpenCallback) {
+  clearTimeout(state.reconnectTimer);
+  state.reconnectTimer = null;
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
     if (onOpenCallback) onOpenCallback();
     return;
+  }
+  if (state.ws && state.ws.readyState === WebSocket.CONNECTING) {
+    const oldWs = state.ws;
+    state.ws = null;
+    try { oldWs.close(); } catch (_) {}
   }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
   state.ws = ws;
 
   ws.onopen = () => {
+    if (state.ws !== ws) return;
     if (onOpenCallback) onOpenCallback();
   };
 
   ws.onmessage = (ev) => {
-    const data = JSON.parse(ev.data);
+    if (state.ws !== ws) return;
+    let data;
+    try {
+      data = JSON.parse(ev.data);
+    } catch (_) {
+      return;
+    }
     if (data.type === "error") {
       if (data.message && data.message.includes("non trovata")) {
         const wasInRoom = $("game-screen").classList.contains("active");
         state.roomCode = null;
-        localStorage.removeItem("na_room_code");
-        sessionStorage.removeItem("na_room_code");
+        safeStorageRemove(localStorage, "na_room_code");
+        safeStorageRemove(sessionStorage, "na_room_code");
+        if (state.autoRejoining) {
+          state.autoRejoining = false;
+          $("room-code-input").value = "";
+        }
         $("game-screen").classList.remove("active");
         $("auth-screen").classList.add("active");
         if (!wasInRoom) {
@@ -318,11 +361,12 @@ function connectWS(onOpenCallback) {
     } else if (data.type === "siren") {
       playSirenBlast(data.from_name, data.duration || 4);
     } else if (data.type === "joined") {
+      state.autoRejoining = false;
       state.roomCode = data.room_code;
       state.playerId = data.player_id;
-      localStorage.setItem("na_player_id", data.player_id);
-      localStorage.setItem("na_room_code", data.room_code);
-      sessionStorage.setItem("na_room_code", data.room_code);
+      safeStorageSet(localStorage, "na_player_id", data.player_id);
+      safeStorageSet(localStorage, "na_room_code", data.room_code);
+      safeStorageSet(sessionStorage, "na_room_code", data.room_code);
       enterGameScreen();
     } else if (data.type === "state") {
       if (typeof data.server_time === "number") {
@@ -337,8 +381,12 @@ function connectWS(onOpenCallback) {
   };
 
   ws.onclose = () => {
+    // Ignore close events from superseded sockets (prevents duplicate reconnect loops on flaky 4G!)
+    if (state.ws !== ws) return;
+    state.ws = null;
     if (state.roomCode) {
-      setTimeout(() => {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = setTimeout(() => {
         connectWS(() => {
           sendWS({
             action: "join_room",
@@ -378,6 +426,7 @@ if (urlCode) {
     setTimeout(() => showToast(`Inserisci il tuo nome e clicca Entra per unirti!`), 400);
   }
 } else if (state.roomCode && state.playerName) {
+  state.autoRejoining = true;
   $("room-code-input").value = state.roomCode;
   connectWS(() => {
     sendWS({
@@ -389,12 +438,39 @@ if (urlCode) {
   });
 }
 
+function lockAuthButtonsTemporarily() {
+  const c = $("btn-create-room");
+  const j = $("btn-join-room");
+  if (c) c.disabled = true;
+  if (j) j.disabled = true;
+  setTimeout(() => {
+    if (c) c.disabled = false;
+    if (j) j.disabled = false;
+  }, 1500);
+}
+
+$("player-name").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    if ($("room-code-input").value.trim()) $("btn-join-room").click();
+    else $("btn-create-room").click();
+  }
+});
+
+$("room-code-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    $("btn-join-room").click();
+  }
+});
+
 $("btn-create-room").addEventListener("click", () => {
   const name = $("player-name").value.trim();
   if (!name) return showAuthError("Inserisci il tuo nome prima di continuare.");
   state.playerName = name;
-  localStorage.setItem("na_player_name", name);
+  safeStorageSet(localStorage, "na_player_name", name);
   $("auth-error").classList.add("hidden");
+  lockAuthButtonsTemporarily();
   connectWS(() => {
     sendWS({ action: "create_room", name, player_id: state.playerId });
   });
@@ -406,8 +482,9 @@ $("btn-join-room").addEventListener("click", () => {
   if (!name) return showAuthError("Inserisci il tuo nome.");
   if (!code) return showAuthError("Inserisci il codice della stanza.");
   state.playerName = name;
-  localStorage.setItem("na_player_name", name);
+  safeStorageSet(localStorage, "na_player_name", name);
   $("auth-error").classList.add("hidden");
+  lockAuthButtonsTemporarily();
   connectWS(() => {
     sendWS({ action: "join_room", code, name, player_id: state.playerId });
   });
@@ -518,6 +595,12 @@ function initMap() {
     map.invalidateSize();
     syncAllGeoCircles();
   });
+  window.addEventListener("orientationchange", () => {
+    setTimeout(() => {
+      map.invalidateSize();
+      syncAllGeoCircles();
+    }, 200);
+  });
 
   state.osmLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 19,
@@ -591,8 +674,11 @@ function startGPS() {
 }
 
 function processLocationFix(lat, lng, accuracy) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return;
+  }
   const now = Date.now();
-  const acc = accuracy || 10;
+  const acc = Number.isFinite(accuracy) && accuracy > 0 ? accuracy : 10;
 
   // Reject noisy spikes if we already have a recent good fix
   if (state.smoothedLat !== null && acc > 60 && now - state.lastGoodFixAt < 15000) {
@@ -1029,7 +1115,7 @@ function updateMapEntities(room, self, players) {
 
     let extraLabel = "";
     if (p.pos_mode === "ping" && (p.ping_at || p.ping_age !== null)) {
-      const estNow = Date.now() / 1000 + state.serverOffset;
+      const estNow = room.paused && room.paused_at ? room.paused_at : Date.now() / 1000 + state.serverOffset;
       const age = p.ping_at ? Math.max(0, Math.floor(estNow - p.ping_at)) : p.ping_age;
       extraLabel = ` (${age}s fa)`;
     } else if (showOutAlert) {
@@ -1085,7 +1171,7 @@ function updateMapEntities(room, self, players) {
   const seenDecoys = new Set();
   for (const d of room.decoys || []) {
     seenDecoys.add(d.id);
-    const label = d.is_own ? `🎭 Falso (${d.name})` : escapeHtml(d.name);
+    const label = d.is_own ? `🎭 Falso (${escapeHtml(d.name)})` : escapeHtml(d.name);
     const dIcon = L.divIcon({
       className: "player-marker",
       html: `<div class="marker-dot decoy"></div><div class="marker-label">${label}</div>`,
@@ -1141,6 +1227,10 @@ function escapeHtml(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function escapeJsAttr(str) {
+  return escapeHtml(String(str).replace(/\\/g, "").replace(/'/g, "").replace(/[\r\n]/g, " "));
 }
 
 // Top & Map Buttons
@@ -1208,11 +1298,13 @@ if (pocketBtn && pocketOverlay && pocketTrack && pocketThumb) {
     e.preventDefault();
     startSlide(e.touches[0].clientX);
   }, { passive: false });
-  pocketThumb.addEventListener("touchmove", (e) => {
+  window.addEventListener("touchmove", (e) => {
+    if (!sliding || !e.touches || !e.touches.length) return;
     e.preventDefault();
     moveSlide(e.touches[0].clientX);
   }, { passive: false });
-  pocketThumb.addEventListener("touchend", endSlide);
+  window.addEventListener("touchend", endSlide);
+  window.addEventListener("touchcancel", endSlide);
 
   pocketThumb.addEventListener("mousedown", (e) => startSlide(e.clientX));
   window.addEventListener("mousemove", (e) => moveSlide(e.clientX));
@@ -1234,7 +1326,7 @@ if (soundBtn) {
   soundBtn.textContent = state.soundEnabled ? "🔊" : "🔇";
   soundBtn.addEventListener("click", () => {
     state.soundEnabled = !state.soundEnabled;
-    localStorage.setItem("na_sound", state.soundEnabled ? "1" : "0");
+    safeStorageSet(localStorage, "na_sound", state.soundEnabled ? "1" : "0");
     soundBtn.textContent = state.soundEnabled ? "🔊" : "🔇";
     if (state.soundEnabled) {
       playTone([523, 659], 0.1, "sine", 0.15);
@@ -1247,6 +1339,7 @@ if (soundBtn) {
 }
 
 $("btn-center-me").addEventListener("click", () => {
+  if (!state.map) return;
   if (state.smoothedLat !== null) {
     state.map.setView([state.smoothedLat, state.smoothedLng], 17);
   } else {
@@ -1255,12 +1348,14 @@ $("btn-center-me").addEventListener("click", () => {
 });
 
 $("btn-center-arsego").addEventListener("click", () => {
+  if (!state.map) return;
   const gs = state.gameState;
   const c = gs ? [gs.room.settings.center_lat, gs.room.settings.center_lng] : ARSEGO_COORDS;
   state.map.setView(c, 16);
 });
 
 $("btn-toggle-sat").addEventListener("click", () => {
+  if (!state.map) return;
   state.isSatellite = !state.isSatellite;
   if (state.isSatellite) {
     state.map.removeLayer(state.osmLayer);
@@ -1302,11 +1397,47 @@ $("btn-close-drawer").addEventListener("click", () => {
   state.activeTab = "map";
 });
 
+// Track active press inside drawer so live GPS updates never destroy a button mid-click!
+const drawerEl = $("drawer");
+if (drawerEl) {
+  let pressSafetyTimer = null;
+  const endPress = () => {
+    clearTimeout(pressSafetyTimer);
+    pressSafetyTimer = null;
+    if (!state.drawerPressed) return;
+    setTimeout(() => {
+      state.drawerPressed = false;
+      if (state.drawerNeedsRefresh && state.activeTab !== "map") {
+        state.drawerNeedsRefresh = false;
+        renderDrawerContent();
+      }
+    }, 120);
+  };
+  const startPress = () => {
+    state.drawerPressed = true;
+    clearTimeout(pressSafetyTimer);
+    // Safety auto-release so drawer updates can NEVER stay stuck on quirky Android browsers
+    pressSafetyTimer = setTimeout(endPress, 1200);
+  };
+  drawerEl.addEventListener("pointerdown", startPress, { passive: true });
+  drawerEl.addEventListener("touchstart", startPress, { passive: true });
+  window.addEventListener("pointerup", endPress, { passive: true });
+  window.addEventListener("touchend", endPress, { passive: true });
+  window.addEventListener("touchcancel", endPress, { passive: true });
+  window.addEventListener("pointercancel", endPress, { passive: true });
+}
+
 function renderDrawerContent(force = false) {
   const gs = state.gameState;
   if (!gs) return;
   const body = $("drawer-body");
   const title = $("drawer-title");
+
+  // Never replace drawer DOM mid-tap/click (prevents swallowed button clicks during live GPS ticks!)
+  if (!force && state.drawerPressed) {
+    state.drawerNeedsRefresh = true;
+    return;
+  }
 
   // Never wipe the settings form while the user is typing or viewing search results
   if (state.activeTab === "settings") {
@@ -1318,6 +1449,13 @@ function renderDrawerContent(force = false) {
     state.renderedSettingsKey = key;
   }
   state.renderedTab = state.activeTab;
+
+  const setDrawerHtml = (html) => {
+    if (force || state.lastDrawerHtml !== html) {
+      state.lastDrawerHtml = html;
+      body.innerHTML = html;
+    }
+  };
 
   if (state.activeTab === "abilities") {
     title.textContent = `⚡ Abilità & Quest (${gs.self.points} pt)`;
@@ -1353,13 +1491,23 @@ function renderDrawerContent(force = false) {
 
     html += `<h4>Abilità Attivabili</h4>`;
     for (const ab of gs.abilities) {
-      const canUse = gs.room.phase === "playing" && !gs.self.caught && gs.self.points >= ab.cost && ab.cooldown_remaining === 0;
-      const btnLabel =
-        ab.cooldown_remaining > 0
-          ? `Ricarica ${ab.cooldown_remaining}s`
-          : ab.cost === 0
-          ? "GRATIS"
-          : `${ab.cost} pt`;
+      const blockedByFog = ab.id === "scan" && gs.room.fog_remaining > 0;
+      const canUse =
+        gs.room.phase === "playing" &&
+        !gs.room.paused &&
+        !gs.self.caught &&
+        !blockedByFog &&
+        gs.self.points >= ab.cost &&
+        ab.cooldown_remaining === 0;
+      const btnLabel = gs.room.paused
+        ? "In pausa"
+        : blockedByFog
+        ? "Nebbia"
+        : ab.cooldown_remaining > 0
+        ? `Ricarica ${ab.cooldown_remaining}s`
+        : ab.cost === 0
+        ? "GRATIS"
+        : `${ab.cost} pt`;
       html += `
         <div class="card">
           <div class="card-row">
@@ -1385,7 +1533,7 @@ function renderDrawerContent(force = false) {
           <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
         </div>`;
     }
-    body.innerHTML = html;
+    setDrawerHtml(html);
   } else if (state.activeTab === "players") {
     title.textContent = `👥 Giocatori (${gs.players.length})`;
     const emojis = ["", "🦊", "👻", "🥷", "🔥", "🦁", "🐸", "🐼", "⚡", "👑"];
@@ -1422,7 +1570,7 @@ function renderDrawerContent(force = false) {
               .join("")}
           </div>`
         : "";
-    body.innerHTML =
+    setDrawerHtml(
       profileCard +
       historyCard +
       gs.players
@@ -1442,10 +1590,10 @@ function renderDrawerContent(force = false) {
           !p.caught &&
           p.id !== gs.self.id
         ) {
-          actions += `<button class="btn btn-accent btn-sm" ${gs.self.points >= 50 ? "" : "disabled"} onclick="giftPoints('${p.id}', 50)">🎁 +50 pt</button>`;
+          actions += `<button class="btn btn-accent btn-sm" ${gs.self.points >= 50 && !gs.room.paused ? "" : "disabled"} onclick="giftPoints('${p.id}', 50)">🎁 +50 pt</button>`;
         }
         if (gs.self.is_host && gs.room.phase !== "lobby") {
-          actions += `<button class="btn btn-secondary btn-sm" onclick="resetPlayerPoints('${p.id}', '${escapeHtml(p.name).replace(/'/g, "")}')">🔄 0 pt</button>`;
+          actions += `<button class="btn btn-secondary btn-sm" onclick="resetPlayerPoints('${p.id}', '${escapeJsAttr(p.name)}')">🔄 0 pt</button>`;
         }
         if (
           (gs.room.phase === "playing" || gs.room.phase === "hiding") &&
@@ -1453,7 +1601,7 @@ function renderDrawerContent(force = false) {
           !p.caught &&
           (gs.self.role === "seeker" || gs.self.is_host || p.id === gs.self.id)
         ) {
-          actions += `<button class="btn btn-danger btn-sm" onclick="catchPlayer('${p.id}')">Catturato!</button>`;
+          actions += `<button class="btn btn-danger btn-sm" ${gs.room.paused ? "disabled" : ""} onclick="catchPlayer('${p.id}')">Catturato!</button>`;
         }
         return `
           <div class="card card-row">
@@ -1464,7 +1612,8 @@ function renderDrawerContent(force = false) {
             <div style="display:flex;gap:6px;">${actions}</div>
           </div>`;
       })
-      .join("");
+      .join("")
+    );
   } else if (state.activeTab === "settings") {
     title.textContent = "⚙️ Zona & Regole";
     const s = gs.room.settings;
@@ -1557,7 +1706,7 @@ function renderDrawerContent(force = false) {
 
       <div class="card setting-row">
         <label>🚶 / 🚲 Modalità Movimento</label>
-        <p class="muted">In modalità Bici il limite velocità sale e i punti sono bilanciati (1 pt ogni 3m). Puoi anche allargare subito il raggio a 1000m.</p>
+        <p class="muted">In modalità Bici il limite velocità sale (22 m/s) e il raggio parte a 1000m. I punti distanza restano +1 pt ogni 50m reali in entrambe le modalità.</p>
         <div style="display:flex;gap:8px;margin-top:6px;">
           <button class="btn ${s.movement_mode !== "bike" ? "btn-primary" : "btn-secondary"} btn-sm" style="flex:1;" ${dis} onclick="setMovementMode('foot')">🚶 A piedi</button>
           <button class="btn ${s.movement_mode === "bike" ? "btn-accent" : "btn-secondary"} btn-sm" style="flex:1;" ${dis} onclick="setMovementMode('bike')">🚲 Bici (1000m)</button>
@@ -1566,7 +1715,7 @@ function renderDrawerContent(force = false) {
 
       <h4 style="margin-top:6px;">🎮 Modalità Extra (attive di default)</h4>
       ${[
-        ["enable_flash_quests", "⚡ Sfida Lampo", "Ogni pochi minuti compare una mini-quest a tempo (es. 50 passi in 60s) con +80 pt bonus."],
+        ["enable_flash_quests", "⚡ Sfida Lampo", "Ogni pochi minuti compare una mini-quest a tempo (es. 45m reali in 60s) con +80 pt bonus."],
         ["enable_quick_chat", "💬 Messaggi Rapidi", "Aggiunge pulsanti rapidi nella scheda Eventi per avvisare gli amici senza aprire WhatsApp."],
         ["enable_drops", "💰 Cassa Punti (Drop)", "Ogni 2.5 min compare un pallino dorato in safe zone: il primo nascondino che ci arriva prende +100 pt."],
       ]
@@ -1595,18 +1744,19 @@ function renderDrawerContent(force = false) {
             ${gs.room.quick_messages
               .map(
                 (m) =>
-                  `<button class="btn btn-secondary btn-sm" onclick="sendQuickMsg('${escapeHtml(m).replace(/'/g, "")}')">${escapeHtml(m)}</button>`
+                  `<button class="btn btn-secondary btn-sm" onclick="sendQuickMsg('${escapeJsAttr(m)}')">${escapeHtml(m)}</button>`
               )
               .join("")}
           </div>
         </div>`;
     }
-    body.innerHTML =
+    setDrawerHtml(
       quickHtml +
       [...gs.room.events]
         .reverse()
         .map((ev) => `<div class="event-item ${ev.kind}">${escapeHtml(ev.text)}</div>`)
-        .join("");
+        .join("")
+    );
   }
 }
 
@@ -1707,6 +1857,11 @@ window.catchPlayer = (targetId) => {
 
 window.updateSetting = (key, value) => {
   sendWS({ action: "update_settings", [key]: Number(value) });
+  if (key === "initial_radius" || key === "min_radius") {
+    setTimeout(() => {
+      if (state.activeTab === "settings") renderDrawerContent(true);
+    }, 250);
+  }
 };
 
 window.toggleBoolSetting = (key, value) => {
@@ -1753,7 +1908,7 @@ window.searchPlace = async () => {
       .map(
         (it) => `
         <button class="btn btn-secondary btn-sm" style="justify-content:flex-start;text-align:left;font-weight:600;"
-          onclick="selectPlace(${parseFloat(it.lat)}, ${parseFloat(it.lon)}, '${escapeHtml(it.display_name).replace(/'/g, "")}')">
+          onclick="selectPlace(${parseFloat(it.lat)}, ${parseFloat(it.lon)}, '${escapeJsAttr(it.display_name)}')">
           📍 ${escapeHtml(it.display_name.split(",").slice(0, 3).join(", "))}
         </button>`
       )
