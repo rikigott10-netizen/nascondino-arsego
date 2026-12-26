@@ -3,7 +3,7 @@ const ARSEGO_COORDS = [45.5401, 11.8781];
 const state = {
   ws: null,
   playerId: localStorage.getItem("na_player_id") || null,
-  roomCode: sessionStorage.getItem("na_room_code") || null,
+  roomCode: localStorage.getItem("na_room_code") || sessionStorage.getItem("na_room_code") || null,
   playerName: localStorage.getItem("na_player_name") || "",
   gameState: null,
   activeTab: "map",
@@ -169,14 +169,27 @@ function connectWS(onOpenCallback) {
   ws.onmessage = (ev) => {
     const data = JSON.parse(ev.data);
     if (data.type === "error") {
-      showAuthError(data.message);
-      showToast(data.message);
+      if (data.message && data.message.includes("non trovata")) {
+        const wasInRoom = $("game-screen").classList.contains("active");
+        state.roomCode = null;
+        localStorage.removeItem("na_room_code");
+        sessionStorage.removeItem("na_room_code");
+        $("game-screen").classList.remove("active");
+        $("auth-screen").classList.add("active");
+        if (!wasInRoom) {
+          showAuthError(data.message);
+        }
+      } else {
+        showAuthError(data.message);
+        showToast(data.message);
+      }
     } else if (data.type === "toast") {
       showToast(data.message);
     } else if (data.type === "joined") {
       state.roomCode = data.room_code;
       state.playerId = data.player_id;
       localStorage.setItem("na_player_id", data.player_id);
+      localStorage.setItem("na_room_code", data.room_code);
       sessionStorage.setItem("na_room_code", data.room_code);
       enterGameScreen();
     } else if (data.type === "state") {
@@ -216,7 +229,7 @@ function showAuthError(msg) {
 // Auth Screen Events
 $("player-name").value = state.playerName;
 
-// Pre-fill room code from invite link (?code=XXXXXX)
+// Pre-fill room code from invite link (?code=XXXXXX), or auto-rejoin last saved room
 const urlCode = new URLSearchParams(location.search).get("code");
 if (urlCode) {
   $("room-code-input").value = urlCode.trim().toUpperCase();
@@ -226,6 +239,16 @@ if (urlCode) {
     $("player-name").focus();
     setTimeout(() => showToast(`Inserisci il tuo nome e clicca Entra per unirti!`), 400);
   }
+} else if (state.roomCode && state.playerName) {
+  $("room-code-input").value = state.roomCode;
+  connectWS(() => {
+    sendWS({
+      action: "join_room",
+      code: state.roomCode,
+      name: state.playerName,
+      player_id: state.playerId,
+    });
+  });
 }
 
 $("btn-create-room").addEventListener("click", () => {
