@@ -11,6 +11,10 @@ const state = {
   renderedSettingsKey: null,
   isSatellite: false,
   testMode: false,
+  soundEnabled: localStorage.getItem("na_sound") !== "0",
+  audioCtx: null,
+  seenEventIds: new Set(),
+  eventsInitialized: false,
 
   // Map layers
   map: null,
@@ -46,6 +50,75 @@ function showToast(msg) {
   el.classList.remove("hidden");
   clearTimeout(el._timer);
   el._timer = setTimeout(() => el.classList.add("hidden"), 3000);
+}
+
+// Web Audio & Vibration Alerts (unlocked on first user interaction)
+function unlockAudio() {
+  try {
+    if (!state.audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) state.audioCtx = new AC();
+    }
+    if (state.audioCtx && state.audioCtx.state === "suspended") {
+      state.audioCtx.resume().catch(() => {});
+    }
+  } catch (_) {}
+}
+
+document.addEventListener("pointerdown", unlockAudio, { once: true });
+
+function playTone(freqs, duration = 0.14, type = "sine", vol = 0.18) {
+  if (!state.soundEnabled) return;
+  try {
+    unlockAudio();
+    const ctx = state.audioCtx;
+    if (!ctx) return;
+    let start = ctx.currentTime;
+    for (const f of freqs) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(f, start);
+      gain.gain.setValueAtTime(vol, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + duration);
+      start += duration * 0.9;
+    }
+  } catch (_) {}
+}
+
+function vibrate(pattern) {
+  if (!state.soundEnabled) return;
+  try {
+    if ("vibrate" in navigator) navigator.vibrate(pattern);
+  } catch (_) {}
+}
+
+function triggerEventFeedback(ev) {
+  if (!ev) return;
+  const text = (ev.text || "").toUpperCase();
+  if (ev.kind === "danger") {
+    playTone([620, 440, 620, 440], 0.14, "square", 0.12);
+    vibrate([220, 100, 220, 100, 300]);
+  } else if (ev.kind === "warn") {
+    playTone([520, 520, 660], 0.16, "triangle", 0.18);
+    vibrate([180, 90, 180]);
+  } else if (ev.kind === "alert" || text.includes("PARTITI") || text.includes("INIZIATA")) {
+    playTone([440, 554, 659], 0.16, "sine", 0.18);
+    vibrate([150, 80, 250]);
+  } else if (ev.kind === "win") {
+    playTone([523, 659, 784, 1046], 0.18, "triangle", 0.2);
+    vibrate([200, 80, 200, 80, 400]);
+  } else if (ev.kind === "quest") {
+    playTone([659, 880], 0.12, "sine", 0.14);
+    vibrate([100, 60, 100]);
+  } else if (ev.kind === "ability") {
+    playTone([392, 523], 0.12, "sine", 0.12);
+    vibrate([90]);
+  }
 }
 
 function formatTimer(seconds) {
@@ -142,6 +215,18 @@ function showAuthError(msg) {
 
 // Auth Screen Events
 $("player-name").value = state.playerName;
+
+// Pre-fill room code from invite link (?code=XXXXXX)
+const urlCode = new URLSearchParams(location.search).get("code");
+if (urlCode) {
+  $("room-code-input").value = urlCode.trim().toUpperCase();
+  if (state.playerName) {
+    setTimeout(() => showToast(`Codice ${urlCode.trim().toUpperCase()} pronto! Clicca Entra.`), 400);
+  } else {
+    $("player-name").focus();
+    setTimeout(() => showToast(`Inserisci il tuo nome e clicca Entra per unirti!`), 400);
+  }
+}
 
 $("btn-create-room").addEventListener("click", () => {
   const name = $("player-name").value.trim();
@@ -444,6 +529,23 @@ function renderGameState() {
     $("end-banner").classList.add("hidden");
   }
 
+  // Detect new room events for sound + vibration alerts
+  const events = room.events || [];
+  if (!state.eventsInitialized) {
+    events.forEach((ev) => state.seenEventIds.add(ev.id));
+    state.eventsInitialized = true;
+  } else {
+    for (const ev of events) {
+      if (!state.seenEventIds.has(ev.id)) {
+        state.seenEventIds.add(ev.id);
+        triggerEventFeedback(ev);
+        if (["danger", "warn", "alert", "win", "quest"].includes(ev.kind)) {
+          showToast(ev.text);
+        }
+      }
+    }
+  }
+
   // Update Map Zone & Markers
   updateMapEntities(room, self, players);
 
@@ -550,11 +652,41 @@ function escapeHtml(str) {
 }
 
 // Top & Map Buttons
-$("btn-copy-code").addEventListener("click", () => {
+$("btn-copy-code").addEventListener("click", async () => {
   const code = $("hud-room-code").textContent;
-  navigator.clipboard?.writeText(code).catch(() => {});
-  showToast(`Codice ${code} copiato!`);
+  const inviteUrl = `${location.origin}/?code=${encodeURIComponent(code)}`;
+  if (navigator.share) {
+    try {
+      await navigator.share({
+        title: "Nascondino Arsego",
+        text: `Entra nella mia partita di Nascondino Arsego! Codice: ${code}`,
+        url: inviteUrl,
+      });
+      return;
+    } catch (_) {
+      // User cancelled or share failed -> fallback to copy
+    }
+  }
+  navigator.clipboard?.writeText(inviteUrl).catch(() => {});
+  showToast(`Link d'invito copiato! (${code})`);
 });
+
+const soundBtn = $("btn-toggle-sound");
+if (soundBtn) {
+  soundBtn.textContent = state.soundEnabled ? "🔊" : "🔇";
+  soundBtn.addEventListener("click", () => {
+    state.soundEnabled = !state.soundEnabled;
+    localStorage.setItem("na_sound", state.soundEnabled ? "1" : "0");
+    soundBtn.textContent = state.soundEnabled ? "🔊" : "🔇";
+    if (state.soundEnabled) {
+      playTone([523, 659], 0.1, "sine", 0.15);
+      vibrate([80]);
+      showToast("🔊 Suoni e vibrazione attivi");
+    } else {
+      showToast("🔇 Suoni e vibrazione disattivati");
+    }
+  });
+}
 
 $("btn-center-me").addEventListener("click", () => {
   if (state.smoothedLat !== null) {
