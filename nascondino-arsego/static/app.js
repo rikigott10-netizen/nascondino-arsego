@@ -98,16 +98,41 @@ function createSirenWavUrl(durationSec = 4) {
   return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
 }
 
-let sirenAudioEl = null;
-function initSirenAudio() {
-  if (sirenAudioEl) return sirenAudioEl;
+let sirenAudioUrl = null;
+function getSirenAudioUrl() {
+  if (!sirenAudioUrl) sirenAudioUrl = createSirenWavUrl(4);
+  return sirenAudioUrl;
+}
+
+// Tiny 0.05s completely silent WAV used only to unlock the iOS media channel on first tap
+let silentUnlockDone = false;
+function unlockSilentMediaChannel() {
+  if (silentUnlockDone) return;
+  silentUnlockDone = true;
   try {
-    sirenAudioEl = new Audio(createSirenWavUrl(4));
-    sirenAudioEl.preload = "auto";
-    sirenAudioEl.playsInline = true;
-    sirenAudioEl.volume = 1.0;
+    const buffer = new ArrayBuffer(44 + 2200); // ~0.05s of pure silence (all zeros)
+    const view = new DataView(buffer);
+    const writeStr = (off, s) => {
+      for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+    };
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + 2200, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 22050, true);
+    view.setUint32(28, 44100, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, 2200, true);
+    const silentEl = new Audio(URL.createObjectURL(new Blob([buffer], { type: "audio/wav" })));
+    silentEl.playsInline = true;
+    const p = silentEl.play();
+    if (p && p.catch) p.catch(() => {});
   } catch (_) {}
-  return sirenAudioEl;
 }
 
 // Web Audio & Vibration Alerts (unlocked on first user interaction)
@@ -127,23 +152,7 @@ function unlockAudio() {
       state.audioCtx.resume().catch(() => {});
     }
   } catch (_) {}
-  try {
-    const el = initSirenAudio();
-    if (el && !el._unlocked) {
-      el._unlocked = true;
-      el.muted = true;
-      const p = el.play();
-      if (p && p.then) {
-        p.then(() => {
-          el.pause();
-          el.currentTime = 0;
-          el.muted = false;
-        }).catch(() => {
-          el.muted = false;
-        });
-      }
-    }
-  } catch (_) {}
+  unlockSilentMediaChannel();
 }
 
 function playSirenBlast(fromName, durationSec = 4) {
@@ -153,19 +162,16 @@ function playSirenBlast(fromName, durationSec = 4) {
     if ("vibrate" in navigator) navigator.vibrate([400, 120, 400, 120, 400, 120, 600]);
   } catch (_) {}
 
-  // Primary: HTMLAudioElement WAV (uses media channel -> bypasses iPhone silent switch on iOS 17+!)
+  // Primary: HTMLAudioElement WAV (created & played ONLY when siren is triggered!)
   try {
-    const el = initSirenAudio();
-    if (el) {
-      el.muted = false;
-      el.volume = 1.0;
-      el.currentTime = 0;
-      const p = el.play();
-      if (p && p.catch) {
-        p.catch(() => fallbackWebAudioSiren(durationSec));
-      }
-      return;
+    const el = new Audio(getSirenAudioUrl());
+    el.playsInline = true;
+    el.volume = 1.0;
+    const p = el.play();
+    if (p && p.catch) {
+      p.catch(() => fallbackWebAudioSiren(durationSec));
     }
+    return;
   } catch (_) {}
   fallbackWebAudioSiren(durationSec);
 }
