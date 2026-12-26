@@ -665,6 +665,34 @@ input[type="range"] {
   animation: pulse 1s infinite;
 }
 
+.marker-dot.drop {
+  width: 24px;
+  height: 24px;
+  background: #fbbf24;
+  border: 3px solid #fff;
+  box-shadow: 0 0 14px rgba(251, 191, 36, 0.9);
+  animation: pulse 1.3s infinite;
+}
+
+.marker-dot.decoy {
+  background: #10b981;
+  border-style: dashed;
+  opacity: 0.85;
+}
+
+.toggle-btn {
+  min-width: 72px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 0.75rem;
+  font-weight: 800;
+  cursor: pointer;
+  color: #fff;
+}
+.toggle-btn.on { background: var(--accent); border-color: #34d399; }
+.toggle-btn.off { background: rgba(255,255,255,0.1); color: var(--muted); }
+
 .marker-label {
   margin-top: 2px;
   padding: 1px 6px;

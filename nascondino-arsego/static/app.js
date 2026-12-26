@@ -23,6 +23,8 @@ const state = {
   zoneCircle: null,
   zoneCenterMarker: null,
   playerMarkers: {},
+  decoyMarkers: {},
+  dropMarker: null,
   selfAccuracyCircle: null,
 
   // GPS state
@@ -541,11 +543,31 @@ function renderGameState() {
     $("lobby-bar").classList.add("hidden");
   }
 
-  // End banner
+  // End banner & optional stats leaderboard
   if (room.phase === "ended") {
     $("end-banner").classList.remove("hidden");
     $("end-title").textContent = room.winner === "seekers" ? "🚨 Vincono i Cercatori!" : "🎉 Vincono i Nascondini!";
     $("end-reason").textContent = room.end_reason;
+    const statsEl = $("end-stats");
+    if (room.stats && room.stats.length) {
+      statsEl.innerHTML =
+        `<div style="font-weight:800;margin-bottom:6px;text-align:center;">🏆 Classifica MVP</div>` +
+        room.stats
+          .map(
+            (st, idx) => `
+          <div class="card card-row" style="padding:8px 10px;margin-bottom:6px;">
+            <div>
+              <strong>${idx === 0 ? "🥇" : idx === 1 ? "🥈" : idx === 2 ? "🥉" : `#${idx + 1}`} ${escapeHtml(st.name)}</strong>
+              <div class="muted">${st.steps} passi • ${st.abilities_used} abilità • ${st.catches} catture</div>
+            </div>
+            <strong>${st.score} pt</strong>
+          </div>`
+          )
+          .join("");
+      statsEl.classList.remove("hidden");
+    } else {
+      statsEl.classList.add("hidden");
+    }
     if (self.is_host) $("btn-back-lobby").classList.remove("hidden");
     else $("btn-back-lobby").classList.add("hidden");
   } else {
@@ -662,6 +684,49 @@ function updateMapEntities(room, self, players) {
     if (!seenIds.has(id)) {
       state.map.removeLayer(state.playerMarkers[id]);
       delete state.playerMarkers[id];
+    }
+  }
+
+  // Optional: Golden Drop marker
+  if (room.drop && room.phase === "playing") {
+    const dropIcon = L.divIcon({
+      className: "player-marker",
+      html: `<div class="marker-dot drop"></div><div class="marker-label">💰 +${room.drop.reward} pt</div>`,
+      iconSize: [100, 40],
+      iconAnchor: [50, 12],
+    });
+    if (state.dropMarker) {
+      state.dropMarker.setLatLng([room.drop.lat, room.drop.lng]);
+    } else {
+      state.dropMarker = L.marker([room.drop.lat, room.drop.lng], { icon: dropIcon }).addTo(state.map);
+    }
+  } else if (state.dropMarker) {
+    state.map.removeLayer(state.dropMarker);
+    state.dropMarker = null;
+  }
+
+  // Optional: Decoy markers
+  const seenDecoys = new Set();
+  for (const d of room.decoys || []) {
+    seenDecoys.add(d.id);
+    const label = d.is_own ? `🎭 Falso (${d.name})` : escapeHtml(d.name);
+    const dIcon = L.divIcon({
+      className: "player-marker",
+      html: `<div class="marker-dot decoy"></div><div class="marker-label">${label}</div>`,
+      iconSize: [100, 34],
+      iconAnchor: [50, 9],
+    });
+    if (state.decoyMarkers[d.id]) {
+      state.decoyMarkers[d.id].setLatLng([d.lat, d.lng]);
+      state.decoyMarkers[d.id].setIcon(dIcon);
+    } else {
+      state.decoyMarkers[d.id] = L.marker([d.lat, d.lng], { icon: dIcon }).addTo(state.map);
+    }
+  }
+  for (const id of Object.keys(state.decoyMarkers)) {
+    if (!seenDecoys.has(id)) {
+      state.map.removeLayer(state.decoyMarkers[id]);
+      delete state.decoyMarkers[id];
     }
   }
 }
@@ -801,6 +866,21 @@ function renderDrawerContent(force = false) {
       html += `<div class="card" style="border-color:#8b5cf6"><strong>📡 Radar Cercatori (${gs.self.radar_remaining}s)</strong>${list || "<div class='muted'>Nessun cercatore con GPS</div>"}</div>`;
     }
 
+    // Active Flash Quest (optional)
+    if (gs.room.flash_quest) {
+      const fq = gs.room.flash_quest;
+      const fpct = Math.min(100, Math.round((fq.progress / fq.target) * 100));
+      html += `
+        <div class="card" style="border-color:#fbbf24;">
+          <div class="card-row">
+            <strong>${fq.completed ? "✅" : "⚡"} ${escapeHtml(fq.title)} (${fq.remaining}s)</strong>
+            <span class="muted">+${fq.reward} pt</span>
+          </div>
+          <p class="muted">${escapeHtml(fq.desc)} (${fq.progress}/${fq.target})</p>
+          <div class="progress-bar"><div class="progress-fill" style="width:${fpct}%;background:#fbbf24;"></div></div>
+        </div>`;
+    }
+
     html += `<h4>Abilità Attivabili</h4>`;
     for (const ab of gs.abilities) {
       const canUse = gs.room.phase === "playing" && !gs.self.caught && gs.self.points >= ab.cost && ab.cooldown_remaining === 0;
@@ -937,13 +1017,53 @@ function renderDrawerContent(force = false) {
           ${state.testMode ? "Attiva" : "Disattiva"}
         </button>
       </div>
+
+      <h4 style="margin-top:6px;">🎮 Modalità Extra (tutte OFF di default)</h4>
+      ${[
+        ["enable_decoy", "🎭 Falso Segnale (Decoy)", "Abilità da 90 pt: piazza un finto puntino vicino a te per confondere i cercatori per 30s."],
+        ["enable_flash_quests", "⚡ Sfida Lampo", "Ogni pochi minuti compare una mini-quest a tempo (es. 50 passi in 60s) con +80 pt bonus."],
+        ["enable_quick_chat", "💬 Messaggi Rapidi", "Aggiunge pulsanti rapidi nella scheda Eventi per avvisare gli amici senza aprire WhatsApp."],
+        ["enable_infection", "🧟 Modalità Infezione", "Quando un nascondino viene catturato diventa un Cercatore e aiuta a prendere gli altri!"],
+        ["enable_drops", "💰 Cassa Punti (Drop)", "Ogni 2.5 min compare un pallino dorato in safe zone: il primo nascondino che ci arriva prende +100 pt."],
+        ["enable_stats", "🏆 Classifica & Statistiche", "A fine partita mostra il podio MVP con passi fatti, abilità usate e catture."],
+      ]
+        .map(
+          ([key, label, desc]) => `
+        <div class="card card-row">
+          <div style="flex:1;">
+            <strong>${label}</strong>
+            <p class="muted">${desc}</p>
+          </div>
+          <button class="toggle-btn ${s[key] ? "on" : "off"}" ${dis} onclick="toggleBoolSetting('${key}', ${!s[key]})">
+            ${s[key] ? "ON" : "OFF"}
+          </button>
+        </div>`
+        )
+        .join("")}
     `;
   } else if (state.activeTab === "events") {
     title.textContent = "📜 Cronologia Eventi";
-    body.innerHTML = [...gs.room.events]
-      .reverse()
-      .map((ev) => `<div class="event-item ${ev.kind}">${escapeHtml(ev.text)}</div>`)
-      .join("");
+    let quickHtml = "";
+    if (gs.room.quick_messages && gs.room.quick_messages.length) {
+      quickHtml = `
+        <div class="card">
+          <strong style="display:block;margin-bottom:8px;">💬 Messaggi Rapidi</strong>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            ${gs.room.quick_messages
+              .map(
+                (m) =>
+                  `<button class="btn btn-secondary btn-sm" onclick="sendQuickMsg('${escapeHtml(m)}')">${escapeHtml(m)}</button>`
+              )
+              .join("")}
+          </div>
+        </div>`;
+    }
+    body.innerHTML =
+      quickHtml +
+      [...gs.room.events]
+        .reverse()
+        .map((ev) => `<div class="event-item ${ev.kind}">${escapeHtml(ev.text)}</div>`)
+        .join("");
   }
 }
 
@@ -987,6 +1107,18 @@ window.catchPlayer = (targetId) => {
 
 window.updateSetting = (key, value) => {
   sendWS({ action: "update_settings", [key]: Number(value) });
+};
+
+window.toggleBoolSetting = (key, value) => {
+  sendWS({ action: "update_settings", [key]: Boolean(value) });
+  // Force redraw of settings tab so toggle flips immediately after server ack
+  setTimeout(() => {
+    if (state.activeTab === "settings") renderDrawerContent(true);
+  }, 250);
+};
+
+window.sendQuickMsg = (text) => {
+  sendWS({ action: "send_quick_msg", text });
 };
 
 window.centerZoneOnArsego = () => {
