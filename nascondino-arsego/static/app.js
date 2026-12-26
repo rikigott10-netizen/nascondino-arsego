@@ -23,6 +23,9 @@ const state = {
   osmLayer: null,
   satLayer: null,
   zoneCircle: null,
+  zoneLat: ARSEGO_COORDS[0],
+  zoneLng: ARSEGO_COORDS[1],
+  zoneRadius: 350,
   zoneCenterMarker: null,
   playerMarkers: {},
   decoyMarkers: {},
@@ -30,6 +33,7 @@ const state = {
   showingTrails: false,
   dropMarker: null,
   selfAccuracyCircle: null,
+  selfAccRadius: 0,
 
   // GPS state
   watchId: null,
@@ -306,29 +310,49 @@ async function requestWakeLock() {
   } catch (_) {}
 }
 
-// Build a real geodesic circle polygon (72 vertices) so leaflet-rotate NEVER stretches/glitches it
-function buildGeoCircle(lat, lng, radiusM, segments = 72) {
-  const pts = [];
-  const earthR = 6371000;
-  const latRad = (lat * Math.PI) / 180;
-  const dLat = (radiusM / earthR) * (180 / Math.PI);
-  const dLng = dLat / Math.max(0.2, Math.cos(latRad));
-  for (let i = 0; i < segments; i++) {
-    const theta = (2 * Math.PI * i) / segments;
-    pts.push([lat + dLat * Math.sin(theta), lng + dLng * Math.cos(theta)]);
+// Exact Web Mercator diameter in CSS pixels for a geographic radius (in meters)
+function radiusMetersToDiameterPx(lat, radiusM, zoom) {
+  const metersPerPx = (156543.03392 * Math.cos((lat * Math.PI) / 180)) / Math.pow(2, zoom);
+  return Math.max(4, (radiusM * 2) / metersPerPx);
+}
+
+function updateGeoCircleMarker(marker, lat, lng, radiusM, className, zoomOverride, skipMove = false) {
+  if (!state.map || !marker) return;
+  const zoom = typeof zoomOverride === "number" ? zoomOverride : state.map.getZoom();
+  const d = radiusMetersToDiameterPx(lat, radiusM, zoom);
+  if (!skipMove) marker.setLatLng([lat, lng]);
+  const el = marker.getElement();
+  const ring = el ? el.querySelector(".geo-circle-ring") : null;
+  if (ring) {
+    ring.style.width = `${d}px`;
+    ring.style.height = `${d}px`;
+  } else {
+    marker.setIcon(
+      L.divIcon({
+        className: "geo-circle-marker",
+        html: `<div class="geo-circle-ring ${className}" style="width:${d}px;height:${d}px;"></div>`,
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+      })
+    );
   }
-  return pts;
+}
+
+function syncAllGeoCircles(zoomOverride, skipMove = false) {
+  if (state.zoneCircle) {
+    updateGeoCircleMarker(state.zoneCircle, state.zoneLat, state.zoneLng, state.zoneRadius, "safe-zone", zoomOverride, skipMove);
+  }
+  if (state.selfAccuracyCircle && state.smoothedLat !== null && state.selfAccRadius > 0) {
+    updateGeoCircleMarker(state.selfAccuracyCircle, state.smoothedLat, state.smoothedLng, state.selfAccRadius, "accuracy", zoomOverride, skipMove);
+  }
 }
 
 // Initialize Leaflet Map centered on Arsego
 function initMap() {
   if (state.map) return;
-  const canvasRenderer = L.canvas({ padding: 1.0 });
   const map = L.map("map", {
     zoomControl: false,
     attributionControl: false,
-    renderer: canvasRenderer,
-    preferCanvas: true,
     dragging: true,
     inertia: true,
     touchZoom: true,
@@ -350,8 +374,12 @@ function initMap() {
   setTimeout(() => {
     map.invalidateSize();
     map.dragging.enable();
+    syncAllGeoCircles();
   }, 250);
-  window.addEventListener("resize", () => map.invalidateSize());
+  window.addEventListener("resize", () => {
+    map.invalidateSize();
+    syncAllGeoCircles();
+  });
 
   state.osmLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 19,
@@ -362,15 +390,23 @@ function initMap() {
     { maxZoom: 19 }
   ).addTo(map);
 
-  state.zoneCircleKey = `${ARSEGO_COORDS[0]},${ARSEGO_COORDS[1]},350`;
-  state.zoneCircle = L.polygon(buildGeoCircle(ARSEGO_COORDS[0], ARSEGO_COORDS[1], 350), {
-    color: "#3b82f6",
-    weight: 3,
-    fillColor: "#3b82f6",
-    fillOpacity: 0.1,
+  // Safe zone circle as a marker inside _norotatePane -> ZERO glitch with leaflet-rotate!
+  const initDiam = radiusMetersToDiameterPx(state.zoneLat, state.zoneRadius, 16);
+  state.zoneCircle = L.marker([state.zoneLat, state.zoneLng], {
     interactive: false,
-    renderer: canvasRenderer,
+    keyboard: false,
+    zIndexOffset: -1000,
+    icon: L.divIcon({
+      className: "geo-circle-marker",
+      html: `<div class="geo-circle-ring safe-zone" style="width:${initDiam}px;height:${initDiam}px;"></div>`,
+      iconSize: [0, 0],
+      iconAnchor: [0, 0],
+    }),
   }).addTo(map);
+
+  // Keep circle diameter locked to exact real-world meters on every zoom/rotate/view change
+  map.on("zoom zoomend viewreset rotate", () => syncAllGeoCircles(undefined, true));
+  map.on("zoomanim", (e) => syncAllGeoCircles(e.zoom, true));
 
   state.zoneCenterMarker = L.marker(ARSEGO_COORDS, {
     draggable: true,
@@ -452,19 +488,24 @@ function processLocationFix(lat, lng, accuracy, isSimulated) {
   $("gps-acc-text").textContent = isSimulated ? "TEST ±4m" : `±${state.accuracy}m`;
   badge.className = `pill pill-gps ${acc <= 15 ? "ok" : acc <= 35 ? "warn" : "bad"}`;
 
-  // Accuracy circle on map (geodesic polygon so it stays rock-solid during rotation)
+  // Accuracy circle on map (marker in _norotatePane -> ZERO glitch with leaflet-rotate!)
+  state.selfAccRadius = acc;
   if (state.map) {
-    const accPts = buildGeoCircle(state.smoothedLat, state.smoothedLng, acc, 48);
     if (!state.selfAccuracyCircle) {
-      state.selfAccuracyCircle = L.polygon(accPts, {
-        color: "#60a5fa",
-        weight: 1,
-        fillColor: "#60a5fa",
-        fillOpacity: 0.12,
+      const accDiam = radiusMetersToDiameterPx(state.smoothedLat, acc, state.map.getZoom());
+      state.selfAccuracyCircle = L.marker([state.smoothedLat, state.smoothedLng], {
         interactive: false,
+        keyboard: false,
+        zIndexOffset: -900,
+        icon: L.divIcon({
+          className: "geo-circle-marker",
+          html: `<div class="geo-circle-ring accuracy" style="width:${accDiam}px;height:${accDiam}px;"></div>`,
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+        }),
       }).addTo(state.map);
     } else {
-      state.selfAccuracyCircle.setLatLngs(accPts);
+      updateGeoCircleMarker(state.selfAccuracyCircle, state.smoothedLat, state.smoothedLng, acc, "accuracy");
     }
   }
 
@@ -718,11 +759,10 @@ setInterval(updateTimers, 200);
 function updateMapEntities(room, self, players) {
   if (!state.map) return;
   const center = [room.settings.center_lat, room.settings.center_lng];
-  const zoneKey = `${center[0].toFixed(6)},${center[1].toFixed(6)},${room.current_radius}`;
-  if (zoneKey !== state.zoneCircleKey) {
-    state.zoneCircleKey = zoneKey;
-    state.zoneCircle.setLatLngs(buildGeoCircle(center[0], center[1], room.current_radius));
-  }
+  state.zoneLat = center[0];
+  state.zoneLng = center[1];
+  state.zoneRadius = room.current_radius;
+  updateGeoCircleMarker(state.zoneCircle, state.zoneLat, state.zoneLng, state.zoneRadius, "safe-zone");
 
   // Show draggable center marker only to host in lobby
   if (room.phase === "lobby" && self.is_host) {
