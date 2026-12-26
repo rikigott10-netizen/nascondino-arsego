@@ -912,6 +912,16 @@ function updateTimers() {
     $("phase-label").textContent = phaseText;
     $("main-timer").textContent = mainText;
     $("shrink-timer").textContent = shrinkText;
+    const pTimer = $("pocket-timer");
+    if (pTimer) pTimer.textContent = mainText;
+  }
+  const pWarn = $("pocket-warn");
+  if (pWarn && gs.self) {
+    if (gs.self.out_of_zone && gs.self.role === "hider" && !gs.self.caught && room.phase === "playing") {
+      pWarn.classList.remove("hidden");
+    } else {
+      pWarn.classList.add("hidden");
+    }
   }
 
   // Smooth 1-by-1 second tick on every pinged marker label (e.g. "Riccardo (12s fa -> 13s fa -> 14s fa)")
@@ -1096,6 +1106,62 @@ $("btn-copy-code").addEventListener("click", async () => {
   navigator.clipboard?.writeText(inviteUrl).catch(() => {});
   showToast(`Link d'invito copiato! (${code})`);
 });
+
+const pocketBtn = $("btn-pocket-mode");
+const pocketOverlay = $("pocket-overlay");
+const pocketTrack = $("pocket-slide-track");
+const pocketThumb = $("pocket-slide-thumb");
+
+if (pocketBtn && pocketOverlay && pocketTrack && pocketThumb) {
+  pocketBtn.addEventListener("click", () => {
+    requestWakeLock();
+    pocketThumb.style.transform = "translateX(0px)";
+    pocketOverlay.classList.remove("hidden");
+  });
+
+  let sliding = false;
+  let startX = 0;
+  let maxSlide = 0;
+
+  const startSlide = (clientX) => {
+    sliding = true;
+    startX = clientX;
+    maxSlide = Math.max(100, pocketTrack.clientWidth - pocketThumb.offsetWidth - 8);
+  };
+
+  const moveSlide = (clientX) => {
+    if (!sliding) return;
+    const dx = Math.max(0, Math.min(maxSlide, clientX - startX));
+    pocketThumb.style.transform = `translateX(${dx}px)`;
+    if (dx >= maxSlide * 0.85) {
+      sliding = false;
+      pocketThumb.style.transform = "translateX(0px)";
+      pocketOverlay.classList.add("hidden");
+    }
+  };
+
+  const endSlide = () => {
+    if (!sliding) return;
+    sliding = false;
+    pocketThumb.style.transition = "transform 0.18s ease";
+    pocketThumb.style.transform = "translateX(0px)";
+    setTimeout(() => (pocketThumb.style.transition = ""), 200);
+  };
+
+  pocketThumb.addEventListener("touchstart", (e) => {
+    e.preventDefault();
+    startSlide(e.touches[0].clientX);
+  }, { passive: false });
+  pocketThumb.addEventListener("touchmove", (e) => {
+    e.preventDefault();
+    moveSlide(e.touches[0].clientX);
+  }, { passive: false });
+  pocketThumb.addEventListener("touchend", endSlide);
+
+  pocketThumb.addEventListener("mousedown", (e) => startSlide(e.clientX));
+  window.addEventListener("mousemove", (e) => moveSlide(e.clientX));
+  window.addEventListener("mouseup", endSlide);
+}
 
 const resetNorthBtn = $("btn-reset-north");
 if (resetNorthBtn) {
