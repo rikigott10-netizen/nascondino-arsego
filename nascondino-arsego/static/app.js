@@ -62,8 +62,62 @@ function showToast(msg) {
   el._timer = setTimeout(() => el.classList.add("hidden"), 3000);
 }
 
+// Build a real PCM WAV Blob siren so iPhone routes it via the media channel (bypasses silent switch on iOS 17+!)
+function createSirenWavUrl(durationSec = 4) {
+  const sampleRate = 22050;
+  const numSamples = sampleRate * durationSec;
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+  const writeStr = (off, s) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, numSamples * 2, true);
+
+  let phase = 0;
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / sampleRate;
+    // Loud police/trap sweep alternating between 780Hz and 1380Hz
+    const freq = 1080 + 300 * Math.sin(2 * Math.PI * 2.2 * t);
+    phase += (2 * Math.PI * freq) / sampleRate;
+    // Slight harmonic richness so it cuts through outdoors
+    const sample = Math.max(-1, Math.min(1, 0.78 * Math.sin(phase) + 0.22 * Math.sin(phase * 2)));
+    view.setInt16(44 + i * 2, sample * 32767, true);
+  }
+  return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
+}
+
+let sirenAudioEl = null;
+function initSirenAudio() {
+  if (sirenAudioEl) return sirenAudioEl;
+  try {
+    sirenAudioEl = new Audio(createSirenWavUrl(4));
+    sirenAudioEl.preload = "auto";
+    sirenAudioEl.playsInline = true;
+    sirenAudioEl.volume = 1.0;
+  } catch (_) {}
+  return sirenAudioEl;
+}
+
 // Web Audio & Vibration Alerts (unlocked on first user interaction)
 function unlockAudio() {
+  try {
+    // iOS 17+ Safari: treat audio as media playback so it plays even with silent switch ON (if volume is up)
+    if (navigator.audioSession && navigator.audioSession.type !== "playback") {
+      navigator.audioSession.type = "playback";
+    }
+  } catch (_) {}
   try {
     if (!state.audioCtx) {
       const AC = window.AudioContext || window.webkitAudioContext;
@@ -72,6 +126,66 @@ function unlockAudio() {
     if (state.audioCtx && state.audioCtx.state === "suspended") {
       state.audioCtx.resume().catch(() => {});
     }
+  } catch (_) {}
+  try {
+    const el = initSirenAudio();
+    if (el && !el._unlocked) {
+      el._unlocked = true;
+      el.muted = true;
+      const p = el.play();
+      if (p && p.then) {
+        p.then(() => {
+          el.pause();
+          el.currentTime = 0;
+          el.muted = false;
+        }).catch(() => {
+          el.muted = false;
+        });
+      }
+    }
+  } catch (_) {}
+}
+
+function playSirenBlast(fromName, durationSec = 4) {
+  unlockAudio();
+  showToast(`🚨 SIRENA ATTIVATA DA ${fromName || "qualcuno"}!`);
+  try {
+    if ("vibrate" in navigator) navigator.vibrate([400, 120, 400, 120, 400, 120, 600]);
+  } catch (_) {}
+
+  // Primary: HTMLAudioElement WAV (uses media channel -> bypasses iPhone silent switch on iOS 17+!)
+  try {
+    const el = initSirenAudio();
+    if (el) {
+      el.muted = false;
+      el.volume = 1.0;
+      el.currentTime = 0;
+      const p = el.play();
+      if (p && p.catch) {
+        p.catch(() => fallbackWebAudioSiren(durationSec));
+      }
+      return;
+    }
+  } catch (_) {}
+  fallbackWebAudioSiren(durationSec);
+}
+
+function fallbackWebAudioSiren(durationSec = 4) {
+  try {
+    const ctx = state.audioCtx;
+    if (!ctx) return;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sawtooth";
+    gain.gain.setValueAtTime(0.45, ctx.currentTime);
+    const steps = Math.max(4, durationSec * 4);
+    for (let i = 0; i < steps; i++) {
+      osc.frequency.setValueAtTime(i % 2 === 0 ? 880 : 1320, ctx.currentTime + i * 0.25);
+    }
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + durationSec);
   } catch (_) {}
 }
 
@@ -195,6 +309,8 @@ function connectWS(onOpenCallback) {
       }
     } else if (data.type === "toast") {
       showToast(data.message);
+    } else if (data.type === "siren") {
+      playSirenBlast(data.from_name, data.duration || 4);
     } else if (data.type === "joined") {
       state.roomCode = data.room_code;
       state.playerId = data.player_id;
@@ -1213,10 +1329,28 @@ window.triggerAbility = (abilityId) => {
       showToast("Nessun altro nascondino attivo da rivelare!");
       return;
     }
+    $("target-modal-title").textContent = "🎯 Scegli chi rivelare";
+    $("target-modal-desc").textContent = "La posizione esatta del giocatore scelto sarà visibile a tutti i cercatori per 20 secondi!";
     $("target-list").innerHTML = targets
       .map(
         (t) =>
-          `<button class="btn btn-danger" onclick="confirmReveal('${t.id}')">🎯 ${escapeHtml(t.name)}</button>`
+          `<button class="btn btn-danger" onclick="confirmTargetAbility('reveal', '${t.id}')">🎯 ${escapeHtml(t.name)}</button>`
+      )
+      .join("");
+    $("target-modal").classList.remove("hidden");
+  } else if (abilityId === "siren") {
+    const gs = state.gameState;
+    const targets = gs.players.filter((p) => !p.caught && p.id !== gs.self.id);
+    if (!targets.length) {
+      showToast("Nessun altro giocatore attivo!");
+      return;
+    }
+    $("target-modal-title").textContent = "🔊 Fai suonare la Sirena a...";
+    $("target-modal-desc").textContent = "Il telefono del giocatore scelto suonerà un allarme fortissimo per 4 secondi!";
+    $("target-list").innerHTML = targets
+      .map(
+        (t) =>
+          `<button class="btn btn-danger" onclick="confirmTargetAbility('siren', '${t.id}')">${t.role === "seeker" ? "🔴" : "🟢"} ${escapeHtml(t.name)}</button>`
       )
       .join("");
     $("target-modal").classList.remove("hidden");
@@ -1225,9 +1359,9 @@ window.triggerAbility = (abilityId) => {
   }
 };
 
-window.confirmReveal = (targetId) => {
+window.confirmTargetAbility = (abilityId, targetId) => {
   $("target-modal").classList.add("hidden");
-  sendWS({ action: "use_ability", ability_id: "reveal", target_id: targetId });
+  sendWS({ action: "use_ability", ability_id: abilityId, target_id: targetId });
 };
 
 $("btn-cancel-target").addEventListener("click", () => {

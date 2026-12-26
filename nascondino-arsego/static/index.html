@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=15" />
+  <link rel="stylesheet" href="/static/style.css?v=16" />
 </head>
 <body>
   <!-- HOME / JOIN SCREEN -->
@@ -164,11 +164,11 @@
     </nav>
   </div>
 
-  <!-- Target Picker Modal (for Reveal Ability) -->
+  <!-- Target Picker Modal (for Reveal / Siren Abilities) -->
   <div id="target-modal" class="modal hidden">
     <div class="modal-card">
-      <h3>🎯 Scegli chi rivelare</h3>
-      <p class="muted">La posizione esatta del giocatore scelto sarà visibile a tutti i cercatori per 20 secondi!</p>
+      <h3 id="target-modal-title">🎯 Scegli chi rivelare</h3>
+      <p id="target-modal-desc" class="muted">La posizione esatta del giocatore scelto sarà visibile a tutti i cercatori per 20 secondi!</p>
       <div id="target-list" class="target-list"></div>
       <button id="btn-cancel-target" class="btn btn-secondary">Annulla</button>
     </div>
@@ -179,6 +179,6 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate.js" crossorigin=""></script>
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=16"></script>
 </body>
 </html>
