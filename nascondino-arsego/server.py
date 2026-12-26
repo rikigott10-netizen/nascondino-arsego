@@ -213,6 +213,7 @@ class RoomSettings:
     shrink_interval_min: int = 3
     shrink_pct: int = 25       # % reduction per shrink
     ping_interval_sec: int = 20
+    movement_mode: str = "foot"  # "foot" | "bike"
     # Extra features (ALL ON by default)
     enable_decoy: bool = True
     enable_flash_quests: bool = True
@@ -246,6 +247,7 @@ class Room:
     flash_quest: Optional[dict] = None   # {"title": str, "desc": str, "target": int, "reward": int, "ends_at": float, "winners": []}
     next_flash_at: float = 0.0
     fog_until: float = 0.0
+    clues: List[dict] = field(default_factory=list)  # {"id", "lat", "lng", "radius", "label", "expires_at"}
 
     def add_event(self, text: str, kind: str = "info"):
         self.events.append({
@@ -434,6 +436,20 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             if len(p.trail) >= 2
         ]
 
+    # Approximate clue rings ("Impronte Luminose") visible only to seekers
+    clues_view = []
+    if room.phase == "playing" and viewer.role == "seeker":
+        for c in room.clues:
+            if c["expires_at"] > now:
+                clues_view.append({
+                    "id": c["id"],
+                    "lat": c["lat"],
+                    "lng": c["lng"],
+                    "radius": c["radius"],
+                    "label": c["label"],
+                    "remaining": max(0, round(c["expires_at"] - now)),
+                })
+
     return {
         "type": "state",
         "server_time": now,
@@ -454,6 +470,7 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             "drop": room.drop if room.settings.enable_drops else None,
             "flash_quest": flash_view,
             "decoys": decoys_view,
+            "clues": clues_view,
             "quick_messages": QUICK_MESSAGES if room.settings.enable_quick_chat else [],
             "stats": stats_view,
             "trails": trails_view,
@@ -727,6 +744,8 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     s.shrink_pct = max(10, min(50, int(data["shrink_pct"])))
                 if "ping_interval_sec" in data:
                     s.ping_interval_sec = max(5, min(60, int(data["ping_interval_sec"])))
+                if "movement_mode" in data and data["movement_mode"] in ("foot", "bike"):
+                    s.movement_mode = data["movement_mode"]
                 for bool_key in (
                     "enable_decoy",
                     "enable_flash_quests",
@@ -792,6 +811,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 current_room.drop = None
                 current_room.flash_quest = None
                 current_room.fog_until = 0.0
+                current_room.clues = []
                 for p in current_room.players.values():
                     p.reset_for_match()
                 current_room.add_event(
@@ -990,6 +1010,16 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     current_player.cooldowns[ability_id] = now + cfg["cooldown"]
                     current_player.abilities_used += 1
                     current_room.add_event(f"🌫️ NEBBIA DI GUERRA! La mappa dei cercatori è oscurata per {cfg['duration']}s!", "ability")
+                    if current_player.lat is not None and current_player.lng is not None:
+                        off_lat, off_lng = offset_latlng(current_player.lat, current_player.lng, random.uniform(15, 45), random.uniform(0, 2 * math.pi))
+                        current_room.clues.append({
+                            "id": str(uuid.uuid4())[:8],
+                            "lat": off_lat,
+                            "lng": off_lng,
+                            "radius": 90,
+                            "label": "✨ Impronta (Nebbia)",
+                            "expires_at": now + 25,
+                        })
 
                 elif ability_id == "scan":
                     current_player.cooldowns[ability_id] = now + cfg["cooldown"]
@@ -1024,7 +1054,38 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                             "duration": cfg["duration"],
                         })
                     await send_json(ws, {"type": "toast", "message": f"🔊 Sirena attivata su {target.name}!"})
+                    if current_player.lat is not None and current_player.lng is not None:
+                        off_lat, off_lng = offset_latlng(current_player.lat, current_player.lng, random.uniform(15, 45), random.uniform(0, 2 * math.pi))
+                        current_room.clues.append({
+                            "id": str(uuid.uuid4())[:8],
+                            "lat": off_lat,
+                            "lng": off_lng,
+                            "radius": 90,
+                            "label": "✨ Impronta (Sirena)",
+                            "expires_at": now + 20,
+                        })
 
+                await broadcast_room(current_room)
+
+            elif action == "gift_points" and current_room and current_player:
+                if current_room.phase != "playing" or current_player.role != "hider" or current_player.caught:
+                    continue
+                target_id = data.get("target_id")
+                amount = int(data.get("amount") or 50)
+                if amount <= 0 or amount > 500:
+                    continue
+                target = current_room.players.get(target_id)
+                if not target or target.id == current_player.id or target.role != "hider" or target.caught:
+                    await send_json(ws, {"type": "error", "message": "Puoi regalare punti solo a un altro nascondino attivo!"})
+                    continue
+                if current_player.points < amount:
+                    await send_json(ws, {"type": "error", "message": f"Ti servono almeno {amount} punti!"})
+                    continue
+                current_player.points -= amount
+                target.points += amount
+                current_room.add_event(f"🤝 {current_player.name} ha regalato {amount} pt a {target.name}!", "quest")
+                if target.ws is not None and not target.ws.closed:
+                    await send_json(target.ws, {"type": "toast", "message": f"🎁 {current_player.name} ti ha regalato +{amount} pt!"})
                 await broadcast_room(current_room)
 
             elif action == "send_quick_msg" and current_room and current_player:
