@@ -159,12 +159,12 @@ class RoomSettings:
     shrink_interval_min: int = 3
     shrink_pct: int = 25       # % reduction per shrink
     ping_interval_sec: int = 20
-    # Optional features (ALL OFF by default)
+    # Extra features (ALL ON by default)
     enable_decoy: bool = True
-    enable_flash_quests: bool = False
-    enable_quick_chat: bool = False
+    enable_flash_quests: bool = True
+    enable_quick_chat: bool = True
     enable_infection: bool = True
-    enable_drops: bool = False
+    enable_drops: bool = True
     enable_stats: bool = True
 
 
