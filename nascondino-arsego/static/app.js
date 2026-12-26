@@ -29,6 +29,7 @@ const state = {
   zoneCenterMarker: null,
   playerMarkers: {},
   decoyMarkers: {},
+  clueMarkers: {},
   trailLayers: [],
   showingTrails: false,
   dropMarker: null,
@@ -467,6 +468,12 @@ function syncAllGeoCircles(zoomOverride, skipMove = false) {
   if (state.selfAccuracyCircle && state.smoothedLat !== null && state.selfAccRadius > 0) {
     updateGeoCircleMarker(state.selfAccuracyCircle, state.smoothedLat, state.smoothedLng, state.selfAccRadius, "accuracy", zoomOverride, skipMove);
   }
+  const clues = state.gameState?.room?.clues || [];
+  for (const c of clues) {
+    if (state.clueMarkers[c.id]) {
+      updateGeoCircleMarker(state.clueMarkers[c.id], c.lat, c.lng, c.radius, "clue", zoomOverride, skipMove);
+    }
+  }
 }
 
 // Initialize Leaflet Map centered on Arsego
@@ -631,7 +638,8 @@ function processLocationFix(lat, lng, accuracy, isSimulated) {
     }
   }
 
-  // Step calculation (anti-jitter + speed check)
+  // Step calculation (anti-jitter + speed check, adapted for Foot vs Bike mode)
+  const isBike = state.gameState?.room?.settings?.movement_mode === "bike";
   if (state.lastStepLat === null) {
     state.lastStepLat = state.smoothedLat;
     state.lastStepLng = state.smoothedLng;
@@ -641,9 +649,11 @@ function processLocationFix(lat, lng, accuracy, isSimulated) {
     const dt = Math.max(0.5, (now - state.lastStepAt) / 1000);
     const speed = dist / dt;
     const minMove = isSimulated ? 1.5 : Math.max(3.0, acc * 0.45);
+    const maxSpeed = isBike ? 22.0 : 11.5;
+    const metersPerPt = isBike ? 3.0 : 0.75;
 
-    if (dist >= minMove && speed <= 11.5) {
-      const steps = Math.max(1, Math.round(dist / 0.75));
+    if (dist >= minMove && speed <= maxSpeed) {
+      const steps = Math.max(1, Math.round(dist / metersPerPt));
       state.pendingSteps += steps;
       state.lastStepLat = state.smoothedLat;
       state.lastStepLng = state.smoothedLng;
@@ -1019,6 +1029,34 @@ function updateMapEntities(room, self, players) {
       delete state.decoyMarkers[id];
     }
   }
+
+  // Glowing approximate clue rings ("Impronte Luminose") visible only to seekers
+  const seenClues = new Set();
+  for (const c of room.clues || []) {
+    seenClues.add(c.id);
+    if (state.clueMarkers[c.id]) {
+      updateGeoCircleMarker(state.clueMarkers[c.id], c.lat, c.lng, c.radius, "clue");
+    } else {
+      const cDiam = radiusMetersToDiameterPx(c.lat, c.radius, state.map.getZoom());
+      state.clueMarkers[c.id] = L.marker([c.lat, c.lng], {
+        interactive: false,
+        keyboard: false,
+        zIndexOffset: -800,
+        icon: L.divIcon({
+          className: "geo-circle-marker",
+          html: `<div class="geo-circle-ring clue" style="width:${cDiam}px;height:${cDiam}px;"></div>`,
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+        }),
+      }).addTo(state.map);
+    }
+  }
+  for (const id of Object.keys(state.clueMarkers)) {
+    if (!seenClues.has(id)) {
+      state.map.removeLayer(state.clueMarkers[id]);
+      delete state.clueMarkers[id];
+    }
+  }
 }
 
 function escapeHtml(str) {
@@ -1252,6 +1290,16 @@ function renderDrawerContent(force = false) {
           actions += `<button class="btn btn-secondary btn-sm" onclick="changeRole('${p.id}', '${nextRole}')">${nextLabel}</button>`;
         }
         if (
+          gs.room.phase === "playing" &&
+          gs.self.role === "hider" &&
+          !gs.self.caught &&
+          p.role === "hider" &&
+          !p.caught &&
+          p.id !== gs.self.id
+        ) {
+          actions += `<button class="btn btn-accent btn-sm" ${gs.self.points >= 50 ? "" : "disabled"} onclick="giftPoints('${p.id}', 50)">🎁 +50 pt</button>`;
+        }
+        if (
           (gs.room.phase === "playing" || gs.room.phase === "hiding") &&
           p.role === "hider" &&
           !p.caught &&
@@ -1342,6 +1390,15 @@ function renderDrawerContent(force = false) {
         <button class="btn ${state.testMode ? "btn-accent" : "btn-secondary"} btn-sm" onclick="toggleTestMode()">
           ${state.testMode ? "Attiva" : "Disattiva"}
         </button>
+      </div>
+
+      <div class="card setting-row">
+        <label>🚶 / 🚲 Modalità Movimento</label>
+        <p class="muted">In modalità Bici il limite velocità sale e i punti sono bilanciati (1 pt ogni 3m). Puoi anche allargare subito il raggio a 1000m.</p>
+        <div style="display:flex;gap:8px;margin-top:6px;">
+          <button class="btn ${s.movement_mode !== "bike" ? "btn-primary" : "btn-secondary"} btn-sm" style="flex:1;" ${dis} onclick="setMovementMode('foot')">🚶 A piedi</button>
+          <button class="btn ${s.movement_mode === "bike" ? "btn-accent" : "btn-secondary"} btn-sm" style="flex:1;" ${dis} onclick="setMovementMode('bike')">🚲 Bici (1000m)</button>
+        </div>
       </div>
 
       <h4 style="margin-top:6px;">🎮 Modalità Extra (attive di default)</h4>
@@ -1448,6 +1505,23 @@ window.setProfileAvatar = (avatar) => {
 
 window.setProfileColor = (color) => {
   sendWS({ action: "set_profile", color });
+};
+
+window.giftPoints = (targetId, amount) => {
+  sendWS({ action: "gift_points", target_id: targetId, amount });
+};
+
+window.setMovementMode = (mode) => {
+  const payload = { action: "update_settings", movement_mode: mode };
+  if (mode === "bike") {
+    payload.initial_radius = 1000;
+  } else {
+    payload.initial_radius = 350;
+  }
+  sendWS(payload);
+  setTimeout(() => {
+    if (state.activeTab === "settings") renderDrawerContent(true);
+  }, 250);
 };
 
 // Proximity Heartbeat Loop (speeds up as a seeker gets within 45m)

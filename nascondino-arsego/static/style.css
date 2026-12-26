@@ -275,6 +275,12 @@ input:focus {
   background: rgba(96, 165, 250, 0.14);
 }
 
+.geo-circle-ring.clue {
+  border: 2.5px dashed #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+  box-shadow: 0 0 18px rgba(245, 158, 11, 0.45);
+}
+
 /* TOP HUD */
 .top-hud {
   position: absolute;
