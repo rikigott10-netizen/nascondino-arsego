@@ -913,7 +913,18 @@ function updateTimers() {
     $("main-timer").textContent = mainText;
     $("shrink-timer").textContent = shrinkText;
     const pTimer = $("pocket-timer");
+    const pLabel = $("pocket-timer-label");
     if (pTimer) pTimer.textContent = mainText;
+    if (pLabel) {
+      pLabel.textContent =
+        room.phase === "playing"
+          ? "TEMPO RIMASTO"
+          : room.phase === "hiding"
+          ? "NASCONDITI! TEMPO RIMASTO"
+          : room.phase === "ended"
+          ? "PARTITA FINITA"
+          : "DURATA PARTITA";
+    }
   }
   const pWarn = $("pocket-warn");
   if (pWarn && gs.self) {
