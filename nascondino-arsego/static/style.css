@@ -723,6 +723,74 @@ input[type="range"] {
 .toggle-btn.on { background: var(--accent); border-color: #34d399; }
 .toggle-btn.off { background: rgba(255,255,255,0.1); color: var(--muted); }
 
+/* Nebbia di Guerra overlay for seekers */
+.fog-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 300;
+  background: radial-gradient(circle at center, rgba(30, 41, 59, 0.88) 0%, rgba(11, 17, 30, 0.96) 100%);
+  backdrop-filter: blur(12px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.fog-box {
+  text-align: center;
+  padding: 20px 26px;
+  border-radius: 18px;
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+}
+
+/* Custom avatar/color picker */
+.picker-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.emoji-chip {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(255,255,255,0.06);
+  font-size: 1.05rem;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.emoji-chip.active {
+  border-color: var(--primary);
+  background: rgba(59, 130, 246, 0.25);
+}
+
+.color-chip {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+}
+.color-chip.active {
+  border-color: #fff;
+  transform: scale(1.15);
+}
+
+.marker-dot.has-avatar {
+  width: 26px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+}
+
 .marker-label {
   margin-top: 2px;
   padding: 1px 6px;

@@ -719,11 +719,48 @@ function renderGameState() {
   if (self.revealed_remaining > 0) effects.push(`🎯 Sei Rivelato: ${self.revealed_remaining}s`);
   if (self.radar_remaining > 0) effects.push(`📡 Radar Attivo: ${self.radar_remaining}s`);
   if (self.turbo_remaining > 0) effects.push(`⚡ Turbo x2: ${self.turbo_remaining}s`);
+  if (self.zone_shield_remaining > 0) effects.push(`🛡️ Scudo Zona: ${self.zone_shield_remaining}s`);
+  if (room.fog_remaining > 0) effects.push(`🌫️ Nebbia: ${room.fog_remaining}s`);
   if (effects.length) {
     effBar.innerHTML = effects.map((e) => `<span class="effect-pill">${e}</span>`).join("");
     effBar.classList.remove("hidden");
   } else {
     effBar.classList.add("hidden");
+  }
+
+  // Fog of War overlay (seekers only!)
+  const fogEl = $("fog-overlay");
+  if (fogEl) {
+    if (room.phase === "playing" && self.role === "seeker" && room.fog_remaining > 0) {
+      $("fog-timer").textContent = room.fog_remaining;
+      fogEl.classList.remove("hidden");
+    } else {
+      fogEl.classList.add("hidden");
+    }
+  }
+
+  // Proximity Heartbeat check (hiders only during playing)
+  const proxEl = $("proximity-alert");
+  if (room.phase === "playing" && self.role === "hider" && !self.caught && state.smoothedLat !== null) {
+    let nearest = Infinity;
+    for (const p of players) {
+      if (p.role === "seeker" && p.lat !== null && p.lng !== null) {
+        const d = haversineMeters(state.smoothedLat, state.smoothedLng, p.lat, p.lng);
+        if (d < nearest) nearest = d;
+      }
+    }
+    state.nearestSeekerDist = nearest;
+    if (proxEl) {
+      if (nearest <= 45) {
+        proxEl.textContent = `💓 PERICOLO! Cercatore a ${Math.round(nearest)}m!`;
+        proxEl.classList.remove("hidden");
+      } else {
+        proxEl.classList.add("hidden");
+      }
+    }
+  } else {
+    state.nearestSeekerDist = Infinity;
+    if (proxEl) proxEl.classList.add("hidden");
   }
 
   // Safe zone compass (shows direction + distance when near edge or outside)
@@ -915,11 +952,14 @@ function updateMapEntities(room, self, players) {
       extraLabel = " 🎯";
     }
 
+    const customStyle = p.color && !p.caught && !p.is_revealed ? `style="background:${p.color};"` : "";
+    const avatarClass = p.avatar ? " has-avatar" : "";
+    const avatarHtml = p.avatar ? escapeHtml(p.avatar) : "";
     const icon = L.divIcon({
       className: "player-marker",
-      html: `<div class="marker-dot ${dotClass}"></div><div class="marker-label">${escapeHtml(p.name)}${extraLabel}</div>`,
-      iconSize: [100, 34],
-      iconAnchor: [50, 9],
+      html: `<div class="marker-dot ${dotClass}${avatarClass}" ${customStyle}>${avatarHtml}</div><div class="marker-label">${escapeHtml(p.name)}${extraLabel}</div>`,
+      iconSize: [100, 40],
+      iconAnchor: [50, p.avatar ? 13 : 9],
     });
 
     if (state.playerMarkers[p.id]) {
@@ -1178,7 +1218,31 @@ function renderDrawerContent(force = false) {
     body.innerHTML = html;
   } else if (state.activeTab === "players") {
     title.textContent = `👥 Giocatori (${gs.players.length})`;
-    body.innerHTML = gs.players
+    const emojis = ["", "🦊", "👻", "🥷", "🔥", "🦁", "🐸", "🐼", "⚡", "👑"];
+    const colors = ["", "#10b981", "#3b82f6", "#f59e0b", "#a855f7", "#ec4899", "#06b6d4", "#ef4444"];
+    const profileCard = `
+      <div class="card">
+        <strong>🎨 Personalizza il tuo puntino</strong>
+        <div class="picker-row">
+          ${emojis
+            .map(
+              (em) =>
+                `<button class="emoji-chip ${gs.self.avatar === em ? "active" : ""}" onclick="setProfileAvatar('${em}')">${em || "•"}</button>`
+            )
+            .join("")}
+        </div>
+        <div class="picker-row" style="margin-top:8px;">
+          ${colors
+            .map(
+              (col) =>
+                `<button class="color-chip ${gs.self.color === col ? "active" : ""}" style="background:${col || "#6b7280"};" onclick="setProfileColor('${col}')" title="${col || "Default"}"></button>`
+            )
+            .join("")}
+        </div>
+      </div>`;
+    body.innerHTML =
+      profileCard +
+      gs.players
       .map((p) => {
         const badge = p.caught ? "💀 Catturato" : p.role === "seeker" ? "🔴 Cercatore" : "🟢 Nascondino";
         let actions = "";
@@ -1198,7 +1262,7 @@ function renderDrawerContent(force = false) {
         return `
           <div class="card card-row">
             <div>
-              <strong>${escapeHtml(p.name)} ${p.is_host ? "👑" : ""}</strong>
+              <strong>${p.avatar ? `${escapeHtml(p.avatar)} ` : ""}${escapeHtml(p.name)} ${p.is_host ? "👑" : ""}</strong>
               <div class="muted">${badge} ${p.connected ? "" : "• Disconnesso"}</div>
             </div>
             <div style="display:flex;gap:6px;">${actions}</div>
@@ -1377,6 +1441,28 @@ $("btn-cancel-target").addEventListener("click", () => {
 window.changeRole = (targetId, role) => {
   sendWS({ action: "set_role", target_id: targetId, role });
 };
+
+window.setProfileAvatar = (avatar) => {
+  sendWS({ action: "set_profile", avatar });
+};
+
+window.setProfileColor = (color) => {
+  sendWS({ action: "set_profile", color });
+};
+
+// Proximity Heartbeat Loop (speeds up as a seeker gets within 45m)
+let lastBeatAt = 0;
+setInterval(() => {
+  const d = state.nearestSeekerDist;
+  if (!state.soundEnabled || !isFinite(d) || d > 45) return;
+  const intervalMs = Math.max(550, Math.min(2200, (d / 45) * 2200));
+  const now = Date.now();
+  if (now - lastBeatAt >= intervalMs) {
+    lastBeatAt = now;
+    playTone([110, 88], 0.09, "sine", 0.28);
+    vibrate([60, 70, 90]);
+  }
+}, 250);
 
 window.catchPlayer = (targetId) => {
   sendWS({ action: "catch_player", target_id: targetId });

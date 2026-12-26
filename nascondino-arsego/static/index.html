@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=17" />
+  <link rel="stylesheet" href="/static/style.css?v=18" />
 </head>
 <body>
   <!-- HOME / JOIN SCREEN -->
@@ -51,6 +51,13 @@
   <div id="game-screen" class="screen">
     <!-- Fullscreen Map -->
     <div id="map"></div>
+    <div id="fog-overlay" class="fog-overlay hidden">
+      <div class="fog-box">
+        <div style="font-size:2.2rem;">🌫️</div>
+        <strong>NEBBIA DI GUERRA</strong>
+        <p class="muted">Segnale disturbato per <span id="fog-timer">15</span>s!</p>
+      </div>
+    </div>
 
     <!-- Top HUD -->
     <header class="top-hud">
@@ -92,6 +99,7 @@
       </div>
 
       <div id="safe-compass" class="effect-pill hidden" style="align-self:center;background:rgba(15,23,42,0.92);border-color:#60a5fa;"></div>
+      <div id="proximity-alert" class="alert-banner danger hidden" style="background:rgba(185,28,28,0.92);"></div>
 
       <div id="active-effects-bar" class="effects-bar hidden"></div>
     </header>
@@ -179,6 +187,6 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate.js" crossorigin=""></script>
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/app.js?v=18"></script>
 </body>
 </html>
