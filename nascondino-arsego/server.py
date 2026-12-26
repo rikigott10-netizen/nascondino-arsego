@@ -296,7 +296,9 @@ async def send_json(ws: Optional[web.WebSocketResponse], payload: dict):
 
 
 def build_state_for_player(room: Room, viewer: Player) -> dict:
-    now = time.time()
+    real_now = time.time()
+    # Freeze displayed countdowns while paused so nothing ticks during a pause
+    now = room.paused_at if (room.paused and room.paused_at) else real_now
     players_view = []
 
     for p in room.players.values():
@@ -418,9 +420,15 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
                         "is_own": p.id == viewer.id,
                     })
 
-    # Flash quest progress for viewer
+    # Flash quest progress for viewer (hiders only)
     flash_view = None
-    if room.settings.enable_flash_quests and room.flash_quest and room.flash_quest["ends_at"] > now:
+    if (
+        room.settings.enable_flash_quests
+        and room.flash_quest
+        and room.flash_quest["ends_at"] > now
+        and viewer.role == "hider"
+        and not viewer.caught
+    ):
         fq = room.flash_quest
         prog = max(0, viewer.steps - viewer.flash_start_steps)
         flash_view = {
@@ -477,7 +485,7 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
 
     return {
         "type": "state",
-        "server_time": now,
+        "server_time": real_now,
         "room": {
             "code": room.code,
             "host_id": room.host_id,
@@ -628,123 +636,135 @@ async def game_loop():
                 if last_act > 0 and (now - last_act) > 7200:
                     ROOMS.pop(code, None)
         for room in list(ROOMS.values()):
-            if room.paused:
-                continue
-            changed = False
+            try:
+                if room.paused:
+                    continue
+                changed = False
 
-            if room.phase == "hiding":
-                elapsed = now - room.phase_started_at
-                if elapsed >= room.settings.hide_time_sec:
-                    room.phase = "playing"
-                    room.match_started_at = now
-                    room.match_ends_at = now + room.settings.match_duration_min * 60
-                    room.next_shrink_at = now + room.settings.shrink_interval_min * 60
-                    room.last_ping_at = now
-                    room.last_survival_tick_at = now
-                    room.shrink_warned = False
-                    room.drop = None
-                    room.next_drop_at = now + 90  # first drop after 1.5 min if enabled
-                    room.flash_quest = None
-                    room.next_flash_at = now + 120  # first flash quest after 2 min if enabled
-                    # Initial ping for all hiders
-                    for p in room.players.values():
-                        if p.lat is not None and p.lng is not None:
-                            p.ping_lat = p.lat
-                            p.ping_lng = p.lng
-                            p.ping_at = now
-                    room.add_event("🔥 Tempo scaduto! I Cercatori sono partiti!", "alert")
-                    changed = True
-
-            elif room.phase == "playing":
-                # Check match timer
-                if now >= room.match_ends_at:
-                    room.phase = "ended"
-                    room.paused = False
-                    room.winner = "hiders"
-                    room.end_reason = "Tempo scaduto! I nascondini hanno resistito."
-                    record_round_result(room, "hiders")
-                    room.add_event("🎉 Tempo scaduto! Vincono i Nascondini!", "win")
-                    changed = True
-                else:
-                    # Check shrink warning (30s before)
-                    if not room.shrink_warned and (room.next_shrink_at - now) <= 30 and room.current_radius > room.settings.min_radius:
-                        room.shrink_warned = True
-                        room.add_event("⚠️ La safe zone si restringe tra 30 secondi!", "warn")
+                if room.phase == "hiding":
+                    elapsed = now - room.phase_started_at
+                    if elapsed >= room.settings.hide_time_sec:
+                        room.phase = "playing"
+                        room.match_started_at = now
+                        room.match_ends_at = now + room.settings.match_duration_min * 60
+                        room.next_shrink_at = now + room.settings.shrink_interval_min * 60
+                        room.last_ping_at = now
+                        room.last_survival_tick_at = now
+                        room.shrink_warned = False
+                        room.drop = None
+                        room.next_drop_at = now + 90  # first drop after 1.5 min if enabled
+                        room.flash_quest = None
+                        room.next_flash_at = now + 120  # first flash quest after 2 min if enabled
+                        # Initial ping for all hiders
+                        for p in room.players.values():
+                            if p.lat is not None and p.lng is not None:
+                                p.ping_lat = p.lat
+                                p.ping_lng = p.lng
+                                p.ping_at = now
+                        room.add_event("🔥 Tempo scaduto! I Cercatori sono partiti!", "alert")
                         changed = True
 
-                    # Check zone shrink
-                    if now >= room.next_shrink_at:
-                        if room.current_radius > room.settings.min_radius:
-                            factor = 1.0 - (room.settings.shrink_pct / 100.0)
-                            new_r = max(room.settings.min_radius, room.current_radius * factor)
-                            room.current_radius = round(new_r, 1)
-                            room.shrink_count += 1
-                            room.add_event(f"🌀 Safe zone ristretta a {int(room.current_radius)}m!", "warn")
-                            # Reward hiders inside safe zone
+                elif room.phase == "playing":
+                    # Check match timer
+                    if now >= room.match_ends_at:
+                        room.phase = "ended"
+                        room.paused = False
+                        room.winner = "hiders"
+                        room.end_reason = "Tempo scaduto! I nascondini hanno resistito."
+                        record_round_result(room, "hiders")
+                        room.add_event("🎉 Tempo scaduto! Vincono i Nascondini!", "win")
+                        changed = True
+                    else:
+                        # Check shrink warning (30s before)
+                        if not room.shrink_warned and (room.next_shrink_at - now) <= 30 and room.current_radius > room.settings.min_radius:
+                            room.shrink_warned = True
+                            room.add_event("⚠️ La safe zone si restringe tra 30 secondi!", "warn")
+                            changed = True
+
+                        # Check zone shrink
+                        if now >= room.next_shrink_at:
+                            if room.current_radius > room.settings.min_radius:
+                                factor = 1.0 - (room.settings.shrink_pct / 100.0)
+                                new_r = max(room.settings.min_radius, room.current_radius * factor)
+                                room.current_radius = round(new_r, 1)
+                                room.shrink_count += 1
+                                room.add_event(f"🌀 Safe zone ristretta a {round(room.current_radius)}m!", "warn")
+                                # Reward hiders inside safe zone and immediately re-evaluate out_of_zone for stationary players
+                                for p in room.players.values():
+                                    if p.lat is not None and p.lng is not None:
+                                        d_center = haversine_m(p.lat, p.lng, room.settings.center_lat, room.settings.center_lng)
+                                        was_out = p.out_of_zone
+                                        p.out_of_zone = d_center > room.current_radius
+                                        if not was_out and p.out_of_zone and p.role == "hider" and not p.caught and p.zone_shield_until <= now:
+                                            room.add_event(
+                                                f"🚨 {p.name} è ora FUORI DALLA SAFE ZONE! Posizione visibile!",
+                                                "danger",
+                                            )
+                                    if p.role == "hider" and not p.caught and not p.out_of_zone:
+                                        p.safe_shrinks_survived += 1
+                                        evaluate_quests(room, p, now)
+                            room.next_shrink_at = now + room.settings.shrink_interval_min * 60
+                            room.shrink_warned = False
+                            changed = True
+
+                        # Periodic ping for hiders (respecting ghost ability)
+                        if (now - room.last_ping_at) >= room.settings.ping_interval_sec:
+                            room.last_ping_at = now
+                            for p in room.players.values():
+                                if p.role == "hider" and not p.caught and p.lat is not None:
+                                    if p.ghost_until <= now:
+                                        p.ping_lat = p.lat
+                                        p.ping_lng = p.lng
+                                        p.ping_at = now
+                            changed = True
+
+                        # Primary points: survival time (+5 pt every 10s, +10 with Turbo x2) for alive hiders inside safe zone
+                        if (now - room.last_survival_tick_at) >= 10.0:
+                            room.last_survival_tick_at = now
                             for p in room.players.values():
                                 if p.role == "hider" and not p.caught and not p.out_of_zone:
-                                    p.safe_shrinks_survived += 1
-                                    evaluate_quests(room, p, now)
-                        room.next_shrink_at = now + room.settings.shrink_interval_min * 60
-                        room.shrink_warned = False
-                        changed = True
-
-                    # Periodic ping for hiders (respecting ghost ability)
-                    if (now - room.last_ping_at) >= room.settings.ping_interval_sec:
-                        room.last_ping_at = now
-                        for p in room.players.values():
-                            if p.role == "hider" and not p.caught and p.lat is not None:
-                                if p.ghost_until <= now:
-                                    p.ping_lat = p.lat
-                                    p.ping_lng = p.lng
-                                    p.ping_at = now
-                        changed = True
-
-                    # Primary points: survival time (+5 pt every 10s, +10 with Turbo x2) for alive hiders inside safe zone
-                    if (now - room.last_survival_tick_at) >= 10.0:
-                        room.last_survival_tick_at = now
-                        for p in room.players.values():
-                            if p.role == "hider" and not p.caught and not p.out_of_zone:
-                                mult = 2 if p.turbo_until > now else 1
-                                p.points += 5 * mult
-                        changed = True
-
-                    # Evaluate time-based quests
-                    for p in room.players.values():
-                        evaluate_quests(room, p, now)
-
-                    # Optional: spawn golden point drop inside safe zone
-                    if room.settings.enable_drops and room.drop is None and now >= room.next_drop_at:
-                        r = max(20.0, room.current_radius * 0.72) * math.sqrt(random.random())
-                        ang = random.uniform(0, 2 * math.pi)
-                        d_lat, d_lng = offset_latlng(room.settings.center_lat, room.settings.center_lng, r, ang)
-                        room.drop = {"lat": d_lat, "lng": d_lng, "reward": 100}
-                        room.add_event("💰 Cassa Punti comparsa nella safe zone! (+100 pt al primo nascondino)", "quest")
-                        changed = True
-
-                    # Optional: flash quest lifecycle
-                    if room.settings.enable_flash_quests:
-                        if room.flash_quest and now >= room.flash_quest["ends_at"]:
-                            room.flash_quest = None
-                            room.next_flash_at = now + 180
-                            changed = True
-                        elif room.flash_quest is None and now >= room.next_flash_at:
-                            target_steps = random.choice([30, 45, 60])
-                            room.flash_quest = {
-                                "title": "Sfida Lampo!",
-                                "desc": f"Percorri {target_steps}m reali in 60s",
-                                "target": target_steps,
-                                "reward": 80,
-                                "ends_at": now + 60,
-                                "winners": [],
-                            }
-                            for p in room.players.values():
-                                p.flash_start_steps = p.steps
-                            room.add_event(f"⚡ SFIDA LAMPO: percorri {target_steps}m reali in 60s (+80 pt)!", "quest")
+                                    mult = 2 if p.turbo_until > now else 1
+                                    p.points += 5 * mult
                             changed = True
 
-            if changed:
-                await broadcast_room(room)
+                        # Evaluate time-based quests
+                        for p in room.players.values():
+                            evaluate_quests(room, p, now)
+
+                        # Optional: spawn golden point drop inside safe zone
+                        if room.settings.enable_drops and room.drop is None and now >= room.next_drop_at:
+                            r = max(20.0, room.current_radius * 0.72) * math.sqrt(random.random())
+                            ang = random.uniform(0, 2 * math.pi)
+                            d_lat, d_lng = offset_latlng(room.settings.center_lat, room.settings.center_lng, r, ang)
+                            room.drop = {"lat": d_lat, "lng": d_lng, "reward": 100}
+                            room.add_event("💰 Cassa Punti comparsa nella safe zone! (+100 pt al primo nascondino)", "quest")
+                            changed = True
+
+                        # Optional: flash quest lifecycle
+                        if room.settings.enable_flash_quests:
+                            if room.flash_quest and now >= room.flash_quest["ends_at"]:
+                                room.flash_quest = None
+                                room.next_flash_at = now + 180
+                                changed = True
+                            elif room.flash_quest is None and now >= room.next_flash_at:
+                                target_steps = random.choice([30, 45, 60])
+                                room.flash_quest = {
+                                    "title": "Sfida Lampo!",
+                                    "desc": f"Percorri {target_steps}m reali in 60s",
+                                    "target": target_steps,
+                                    "reward": 80,
+                                    "ends_at": now + 60,
+                                    "winners": [],
+                                }
+                                for p in room.players.values():
+                                    p.flash_start_steps = p.steps
+                                room.add_event(f"⚡ SFIDA LAMPO: percorri {target_steps}m reali in 60s (+80 pt)!", "quest")
+                                changed = True
+
+                if changed:
+                    await broadcast_room(room)
+            except Exception:
+                continue
 
 
 async def ws_handler(request: web.Request) -> web.WebSocketResponse:
@@ -764,575 +784,611 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 continue
 
             action = data.get("action")
-
-            if action == "create_room":
-                name = (data.get("name") or "Giocatore").strip()[:20] or "Giocatore"
-                player_id = data.get("player_id") or str(uuid.uuid4())
-                code = gen_room_code(set(ROOMS.keys()))
-                room = Room(code=code, host_id=player_id)
-                player = Player(id=player_id, name=name, role="hider", is_host=True, ws=ws)
-                room.players[player_id] = player
-                room.add_event(f"🏠 Stanza {code} creata da {name}.", "info")
-                ROOMS[code] = room
-                current_room = room
-                current_player = player
-                await send_json(ws, {"type": "joined", "room_code": code, "player_id": player_id})
-                await broadcast_room(room)
-
-            elif action == "join_room":
-                code = (data.get("code") or "").strip().upper()
-                name = (data.get("name") or "Giocatore").strip()[:20] or "Giocatore"
-                player_id = data.get("player_id") or str(uuid.uuid4())
-
-                room = ROOMS.get(code)
-                if not room:
-                    await send_json(ws, {"type": "error", "message": f"Stanza '{code}' non trovata."})
-                    continue
-
-                if player_id in room.players:
-                    player = room.players[player_id]
-                    player.name = name
-                    player.connected = True
-                    player.ws = ws
-                    room.add_event(f"🔄 {name} si è riconnesso.", "info")
-                else:
-                    if room.phase not in ("lobby", "ended"):
-                        # Allow late join as caught/spectator or hider? Let's allow joining as hider if hiding, else seeker/spectator
-                        role = "seeker" if room.phase == "playing" else "hider"
-                    else:
-                        role = "hider"
-                    player = Player(id=player_id, name=name, role=role, initial_role=role, is_host=False, ws=ws)
+            try:
+                if action == "create_room":
+                    name = (data.get("name") or "Giocatore").strip()[:20] or "Giocatore"
+                    player_id = data.get("player_id") or str(uuid.uuid4())
+                    code = gen_room_code(set(ROOMS.keys()))
+                    room = Room(code=code, host_id=player_id)
+                    player = Player(id=player_id, name=name, role="hider", is_host=True, ws=ws)
                     room.players[player_id] = player
-                    room.add_event(f"👋 {name} è entrato nella partita.", "info")
+                    room.add_event(f"🏠 Stanza {code} creata da {name}.", "info")
+                    ROOMS[code] = room
+                    current_room = room
+                    current_player = player
+                    await send_json(ws, {"type": "joined", "room_code": code, "player_id": player_id})
+                    await broadcast_room(room)
 
-                current_room = room
-                current_player = player
-                await send_json(ws, {"type": "joined", "room_code": code, "player_id": player_id})
-                await broadcast_room(room)
+                elif action == "join_room":
+                    code = (data.get("code") or "").strip().upper()
+                    name = (data.get("name") or "Giocatore").strip()[:20] or "Giocatore"
+                    player_id = data.get("player_id") or str(uuid.uuid4())
 
-            elif action == "update_settings" and current_room and current_player:
-                if not current_player.is_host or current_room.phase != "lobby":
-                    continue
-                s = current_room.settings
-                if "center_lat" in data and "center_lng" in data:
-                    s.center_lat = float(data["center_lat"])
-                    s.center_lng = float(data["center_lng"])
-                if "initial_radius" in data:
-                    s.initial_radius = max(50, min(3000, int(data["initial_radius"])))
-                    current_room.current_radius = float(s.initial_radius)
-                if "min_radius" in data:
-                    s.min_radius = max(15, min(500, int(data["min_radius"])))
-                if s.min_radius > s.initial_radius:
-                    s.min_radius = s.initial_radius
-                if "match_duration_min" in data:
-                    s.match_duration_min = max(3, min(120, int(data["match_duration_min"])))
-                if "hide_time_sec" in data:
-                    s.hide_time_sec = max(10, min(300, int(data["hide_time_sec"])))
-                if "shrink_interval_min" in data:
-                    s.shrink_interval_min = max(1, min(20, int(data["shrink_interval_min"])))
-                if "shrink_pct" in data:
-                    s.shrink_pct = max(10, min(50, int(data["shrink_pct"])))
-                if "ping_interval_sec" in data:
-                    s.ping_interval_sec = max(5, min(60, int(data["ping_interval_sec"])))
-                if "movement_mode" in data and data["movement_mode"] in ("foot", "bike"):
-                    s.movement_mode = data["movement_mode"]
-                for bool_key in (
-                    "enable_decoy",
-                    "enable_flash_quests",
-                    "enable_quick_chat",
-                    "enable_infection",
-                    "enable_drops",
-                    "enable_stats",
-                ):
-                    if bool_key in data:
-                        setattr(s, bool_key, bool(data[bool_key]))
-                await broadcast_room(current_room)
+                    room = ROOMS.get(code)
+                    if not room:
+                        await send_json(ws, {"type": "error", "message": f"Stanza '{code}' non trovata."})
+                        continue
 
-            elif action == "set_profile" and current_room and current_player:
-                av = str(data.get("avatar") if "avatar" in data else current_player.avatar)
-                col = str(data.get("color") if "color" in data else current_player.color)
-                if av in ALLOWED_AVATARS:
-                    current_player.avatar = av
-                if col in ALLOWED_COLORS:
-                    current_player.color = col
-                await broadcast_room(current_room)
+                    if player_id in room.players:
+                        player = room.players[player_id]
+                        player.name = name
+                        player.connected = True
+                        player.ws = ws
+                        room.add_event(f"🔄 {name} si è riconnesso.", "info")
+                    else:
+                        if room.phase not in ("lobby", "ended"):
+                            # Allow late join as caught/spectator or hider? Let's allow joining as hider if hiding, else seeker/spectator
+                            role = "seeker" if room.phase == "playing" else "hider"
+                        else:
+                            role = "hider"
+                        player = Player(id=player_id, name=name, role=role, initial_role=role, is_host=False, ws=ws)
+                        room.players[player_id] = player
+                        room.add_event(f"👋 {name} è entrato nella partita.", "info")
 
-            elif action == "set_role" and current_room and current_player:
-                if current_room.phase != "lobby":
-                    continue
-                target_id = data.get("target_id") or current_player.id
-                role = data.get("role")
-                if role not in ("hider", "seeker"):
-                    continue
-                if target_id == current_player.id or current_player.is_host:
-                    target = current_room.players.get(target_id)
-                    if target:
-                        target.role = role
-                        await broadcast_room(current_room)
+                    current_room = room
+                    current_player = player
+                    await send_json(ws, {"type": "joined", "room_code": code, "player_id": player_id})
+                    await broadcast_room(room)
 
-            elif action == "randomize_roles" and current_room and current_player:
-                if not current_player.is_host or current_room.phase != "lobby":
-                    continue
-                plist = list(current_room.players.values())
-                if len(plist) >= 2:
-                    chosen = random.choice(plist)
-                    for p in plist:
-                        p.role = "seeker" if p.id == chosen.id else "hider"
-                    current_room.add_event(f"🎲 Ruoli sorteggiati! {chosen.name} è il Cercatore.", "info")
+                elif action == "update_settings" and current_room and current_player:
+                    if not current_player.is_host or current_room.phase != "lobby":
+                        continue
+                    s = current_room.settings
+                    if "center_lat" in data and "center_lng" in data:
+                        clat = float(data["center_lat"])
+                        clng = float(data["center_lng"])
+                        if math.isfinite(clat) and math.isfinite(clng) and -90 <= clat <= 90 and -180 <= clng <= 180:
+                            s.center_lat = clat
+                            s.center_lng = clng
+                    if "initial_radius" in data:
+                        s.initial_radius = max(50, min(3000, int(data["initial_radius"])))
+                        current_room.current_radius = float(s.initial_radius)
+                    if "min_radius" in data:
+                        s.min_radius = max(15, min(500, int(data["min_radius"])))
+                    if s.min_radius > s.initial_radius:
+                        s.min_radius = s.initial_radius
+                    if "match_duration_min" in data:
+                        s.match_duration_min = max(3, min(120, int(data["match_duration_min"])))
+                    if "hide_time_sec" in data:
+                        s.hide_time_sec = max(10, min(300, int(data["hide_time_sec"])))
+                    if "shrink_interval_min" in data:
+                        s.shrink_interval_min = max(1, min(20, int(data["shrink_interval_min"])))
+                    if "shrink_pct" in data:
+                        s.shrink_pct = max(10, min(50, int(data["shrink_pct"])))
+                    if "ping_interval_sec" in data:
+                        s.ping_interval_sec = max(5, min(60, int(data["ping_interval_sec"])))
+                    if "movement_mode" in data and data["movement_mode"] in ("foot", "bike"):
+                        s.movement_mode = data["movement_mode"]
+                    for bool_key in (
+                        "enable_decoy",
+                        "enable_flash_quests",
+                        "enable_quick_chat",
+                        "enable_infection",
+                        "enable_drops",
+                        "enable_stats",
+                    ):
+                        if bool_key in data:
+                            setattr(s, bool_key, bool(data[bool_key]))
                     await broadcast_room(current_room)
 
-            elif action == "start_game" and current_room and current_player:
-                if not current_player.is_host or current_room.phase not in ("lobby", "ended"):
-                    continue
-                seekers = [p for p in current_room.players.values() if p.role == "seeker"]
-                hiders = [p for p in current_room.players.values() if p.role == "hider"]
-                if not seekers or not hiders:
-                    await send_json(ws, {"type": "error", "message": "Servono almeno 1 Cercatore e 1 Nascondino per iniziare!"})
-                    continue
+                elif action == "set_profile" and current_room and current_player:
+                    av = str(data.get("avatar") if "avatar" in data else current_player.avatar)
+                    col = str(data.get("color") if "color" in data else current_player.color)
+                    if av in ALLOWED_AVATARS:
+                        current_player.avatar = av
+                    if col in ALLOWED_COLORS:
+                        current_player.color = col
+                    await broadcast_room(current_room)
 
-                now = time.time()
-                current_room.phase = "hiding"
-                current_room.phase_started_at = now
-                current_room.current_radius = float(current_room.settings.initial_radius)
-                current_room.shrink_count = 0
-                current_room.shrink_warned = False
-                current_room.winner = None
-                current_room.end_reason = ""
-                current_room.drop = None
-                current_room.flash_quest = None
-                current_room.fog_until = 0.0
-                current_room.clues = []
-                current_room.paused = False
-                current_room.paused_at = 0.0
-                for p in current_room.players.values():
-                    p.reset_for_match()
-                current_room.add_event(
-                    f"🏃 Partita iniziata! {current_room.settings.hide_time_sec}s per nascondersi!",
-                    "alert",
-                )
-                await broadcast_room(current_room)
+                elif action == "set_role" and current_room and current_player:
+                    if current_room.phase != "lobby":
+                        continue
+                    target_id = data.get("target_id") or current_player.id
+                    role = data.get("role")
+                    if role not in ("hider", "seeker"):
+                        continue
+                    if target_id == current_player.id or current_player.is_host:
+                        target = current_room.players.get(target_id)
+                        if target:
+                            target.role = role
+                            await broadcast_room(current_room)
 
-            elif action == "reset_lobby" and current_room and current_player:
-                if not current_player.is_host:
-                    continue
-                current_room.phase = "lobby"
-                current_room.current_radius = float(current_room.settings.initial_radius)
-                current_room.winner = None
-                current_room.end_reason = ""
-                current_room.drop = None
-                current_room.flash_quest = None
-                current_room.fog_until = 0.0
-                current_room.clues = []
-                current_room.paused = False
-                current_room.paused_at = 0.0
-                for p in current_room.players.values():
-                    p.reset_for_match()
-                current_room.add_event("🔄 Tornati in lobby.", "info")
-                await broadcast_room(current_room)
+                elif action == "randomize_roles" and current_room and current_player:
+                    if not current_player.is_host or current_room.phase != "lobby":
+                        continue
+                    plist = list(current_room.players.values())
+                    if len(plist) >= 2:
+                        chosen = random.choice(plist)
+                        for p in plist:
+                            p.role = "seeker" if p.id == chosen.id else "hider"
+                        current_room.add_event(f"🎲 Ruoli sorteggiati! {chosen.name} è il Cercatore.", "info")
+                        await broadcast_room(current_room)
 
-            elif action == "toggle_pause" and current_room and current_player:
-                if not current_player.is_host or current_room.phase not in ("hiding", "playing"):
-                    continue
-                now = time.time()
-                if not current_room.paused:
-                    current_room.paused = True
-                    current_room.paused_at = now
-                    current_room.add_event(f"⏸️ Partita messa in PAUSA da {current_player.name}.", "warn")
-                else:
-                    delta = max(0.0, now - current_room.paused_at)
+                elif action == "start_game" and current_room and current_player:
+                    if not current_player.is_host or current_room.phase not in ("lobby", "ended"):
+                        continue
+                    seekers = [p for p in current_room.players.values() if p.role == "seeker"]
+                    hiders = [p for p in current_room.players.values() if p.role == "hider"]
+                    if not seekers or not hiders:
+                        await send_json(ws, {"type": "error", "message": "Servono almeno 1 Cercatore e 1 Nascondino per iniziare!"})
+                        continue
+
+                    now = time.time()
+                    current_room.phase = "hiding"
+                    current_room.phase_started_at = now
+                    current_room.current_radius = float(current_room.settings.initial_radius)
+                    current_room.shrink_count = 0
+                    current_room.shrink_warned = False
+                    current_room.winner = None
+                    current_room.end_reason = ""
+                    current_room.drop = None
+                    current_room.flash_quest = None
+                    current_room.fog_until = 0.0
+                    current_room.clues = []
                     current_room.paused = False
                     current_room.paused_at = 0.0
-                    # Shift every active timestamp forward so zero seconds are lost
-                    if current_room.phase_started_at:
-                        current_room.phase_started_at += delta
-                    if current_room.match_started_at:
-                        current_room.match_started_at += delta
-                    if current_room.match_ends_at:
-                        current_room.match_ends_at += delta
-                    if current_room.next_shrink_at:
-                        current_room.next_shrink_at += delta
-                    if current_room.last_ping_at:
-                        current_room.last_ping_at += delta
-                    if current_room.last_survival_tick_at:
-                        current_room.last_survival_tick_at += delta
-                    if current_room.next_drop_at:
-                        current_room.next_drop_at += delta
-                    if current_room.next_flash_at:
-                        current_room.next_flash_at += delta
-                    if current_room.fog_until > 0:
-                        current_room.fog_until += delta
-                    if current_room.flash_quest:
-                        current_room.flash_quest["ends_at"] += delta
-                    for c in current_room.clues:
-                        c["expires_at"] += delta
                     for p in current_room.players.values():
-                        if p.ghost_until > 0:
-                            p.ghost_until += delta
-                        if p.revealed_until > 0:
-                            p.revealed_until += delta
-                        if p.radar_until > 0:
-                            p.radar_until += delta
-                        if p.turbo_until > 0:
-                            p.turbo_until += delta
-                        if p.zone_shield_until > 0:
-                            p.zone_shield_until += delta
-                        if p.decoy_until > 0:
-                            p.decoy_until += delta
-                        if p.ping_at > 0:
-                            p.ping_at += delta
-                        if p.anchor_at > 0:
-                            p.anchor_at += delta
-                        for k in list(p.cooldowns.keys()):
-                            p.cooldowns[k] += delta
-                    current_room.add_event(f"▶️ Partita RIPRESA da {current_player.name}!", "alert")
-                await broadcast_room(current_room)
+                        p.reset_for_match()
+                    current_room.add_event(
+                        f"🏃 Partita iniziata! {current_room.settings.hide_time_sec}s per nascondersi!",
+                        "alert",
+                    )
+                    await broadcast_room(current_room)
 
-            elif action == "reset_points" and current_room and current_player:
-                if not current_player.is_host:
-                    continue
-                target_id = data.get("target_id")
-                if target_id:
-                    target = current_room.players.get(target_id)
-                    if not target:
+                elif action == "reset_lobby" and current_room and current_player:
+                    if not current_player.is_host:
                         continue
-                    target.points = 0
-                    current_room.add_event(f"🔄 {current_player.name} ha azzerato i punti di {target.name}!", "warn")
-                else:
+                    current_room.phase = "lobby"
+                    current_room.current_radius = float(current_room.settings.initial_radius)
+                    current_room.winner = None
+                    current_room.end_reason = ""
+                    current_room.drop = None
+                    current_room.flash_quest = None
+                    current_room.fog_until = 0.0
+                    current_room.clues = []
+                    current_room.paused = False
+                    current_room.paused_at = 0.0
                     for p in current_room.players.values():
-                        p.points = 0
-                    current_room.add_event(f"🔄 {current_player.name} ha azzerato i punti di tutti!", "warn")
-                await broadcast_room(current_room)
+                        p.reset_for_match()
+                    current_room.add_event("🔄 Tornati in lobby.", "info")
+                    await broadcast_room(current_room)
 
-            elif action == "update_location" and current_room and current_player:
-                lat = data.get("lat")
-                lng = data.get("lng")
-                accuracy = data.get("accuracy")
-                steps_delta = int(data.get("steps_delta") or 0)
-                if lat is None or lng is None:
-                    continue
+                elif action == "toggle_pause" and current_room and current_player:
+                    if not current_player.is_host or current_room.phase not in ("hiding", "playing"):
+                        continue
+                    now = time.time()
+                    if not current_room.paused:
+                        current_room.paused = True
+                        current_room.paused_at = now
+                        current_room.add_event(f"⏸️ Partita messa in PAUSA da {current_player.name}.", "warn")
+                    else:
+                        delta = max(0.0, now - current_room.paused_at)
+                        current_room.paused = False
+                        current_room.paused_at = 0.0
+                        # Shift every active timestamp forward so zero seconds are lost
+                        if current_room.phase_started_at:
+                            current_room.phase_started_at += delta
+                        if current_room.match_started_at:
+                            current_room.match_started_at += delta
+                        if current_room.match_ends_at:
+                            current_room.match_ends_at += delta
+                        if current_room.next_shrink_at:
+                            current_room.next_shrink_at += delta
+                        if current_room.last_ping_at:
+                            current_room.last_ping_at += delta
+                        if current_room.last_survival_tick_at:
+                            current_room.last_survival_tick_at += delta
+                        if current_room.next_drop_at:
+                            current_room.next_drop_at += delta
+                        if current_room.next_flash_at:
+                            current_room.next_flash_at += delta
+                        if current_room.fog_until > 0:
+                            current_room.fog_until += delta
+                        if current_room.flash_quest:
+                            current_room.flash_quest["ends_at"] += delta
+                        for c in current_room.clues:
+                            c["expires_at"] += delta
+                        for p in current_room.players.values():
+                            if p.ghost_until > 0:
+                                p.ghost_until += delta
+                            if p.revealed_until > 0:
+                                p.revealed_until += delta
+                            if p.radar_until > 0:
+                                p.radar_until += delta
+                            if p.turbo_until > 0:
+                                p.turbo_until += delta
+                            if p.zone_shield_until > 0:
+                                p.zone_shield_until += delta
+                            if p.decoy_until > 0:
+                                p.decoy_until += delta
+                            if p.ping_at > 0:
+                                p.ping_at += delta
+                            if p.anchor_at > 0:
+                                p.anchor_at += delta
+                            for k in list(p.cooldowns.keys()):
+                                p.cooldowns[k] += delta
+                        current_room.add_event(f"▶️ Partita RIPRESA da {current_player.name}!", "alert")
+                    await broadcast_room(current_room)
 
-                now = time.time()
-                current_player.lat = float(lat)
-                current_player.lng = float(lng)
-                current_player.accuracy = float(accuracy) if accuracy is not None else None
-                current_player.last_pos_at = now
+                elif action == "reset_points" and current_room and current_player:
+                    if not current_player.is_host:
+                        continue
+                    target_id = data.get("target_id")
+                    if target_id:
+                        target = current_room.players.get(target_id)
+                        if not target:
+                            continue
+                        target.points = 0
+                        current_room.add_event(f"🔄 {current_player.name} ha azzerato i punti di {target.name}!", "warn")
+                    else:
+                        for p in current_room.players.values():
+                            p.points = 0
+                        current_room.add_event(f"🔄 {current_player.name} ha azzerato i punti di tutti!", "warn")
+                    await broadcast_room(current_room)
 
-                # Check safe zone
-                dist = haversine_m(
-                    current_player.lat,
-                    current_player.lng,
-                    current_room.settings.center_lat,
-                    current_room.settings.center_lng,
-                )
-                was_out = current_player.out_of_zone
-                is_out = dist > current_room.current_radius
-                current_player.out_of_zone = is_out
+                elif action == "update_location" and current_room and current_player:
+                    lat = data.get("lat")
+                    lng = data.get("lng")
+                    accuracy = data.get("accuracy")
+                    if lat is None or lng is None:
+                        continue
+                    lat_f = float(lat)
+                    lng_f = float(lng)
+                    if not (math.isfinite(lat_f) and math.isfinite(lng_f) and -90 <= lat_f <= 90 and -180 <= lng_f <= 180):
+                        continue
 
-                if current_room.phase == "playing" and not current_room.paused and current_player.role == "hider" and not current_player.caught:
-                    if not was_out and is_out:
-                        if current_player.zone_shield_until <= now:
-                            current_room.add_event(
-                                f"🚨 {current_player.name} è FUORI DALLA SAFE ZONE! Posizione visibile!",
-                                "danger",
-                            )
-                    elif was_out and not is_out:
-                        if current_player.zone_shield_until <= now:
-                            current_room.add_event(f"✅ {current_player.name} è rientrato nella safe zone.", "info")
+                    acc_clean = None
+                    if accuracy is not None:
+                        acc_f = float(accuracy)
+                        if math.isfinite(acc_f) and acc_f >= 0:
+                            acc_clean = acc_f
 
-                # Check golden drop pickup (optional)
-                if (
-                    current_room.settings.enable_drops
-                    and not current_room.paused
-                    and current_room.drop is not None
-                    and current_room.phase == "playing"
-                    and current_player.role == "hider"
-                    and not current_player.caught
-                ):
-                    d_drop = haversine_m(
+                    now = time.time()
+                    current_player.lat = lat_f
+                    current_player.lng = lng_f
+                    current_player.accuracy = acc_clean
+                    current_player.last_pos_at = now
+
+                    # Check safe zone
+                    dist = haversine_m(
                         current_player.lat,
                         current_player.lng,
-                        current_room.drop["lat"],
-                        current_room.drop["lng"],
+                        current_room.settings.center_lat,
+                        current_room.settings.center_lng,
                     )
-                    if d_drop <= 22.0:
-                        reward = current_room.drop["reward"]
-                        current_player.points += reward
-                        current_player.drops_collected += 1
-                        current_room.drop = None
-                        current_room.next_drop_at = now + 150
-                        current_room.add_event(f"💰 {current_player.name} ha preso la Cassa Punti (+{reward} pt)!", "quest")
+                    was_out = current_player.out_of_zone
+                    is_out = dist > current_room.current_radius
+                    current_player.out_of_zone = is_out
 
-                # Record trail breadcrumb during hiding/playing (max 120 points, >= 8m apart)
-                if current_room.phase in ("hiding", "playing") and len(current_player.trail) < 120:
-                    if not current_player.trail:
-                        current_player.trail.append([round(current_player.lat, 6), round(current_player.lng, 6)])
-                    else:
-                        last_pt = current_player.trail[-1]
-                        if haversine_m(last_pt[0], last_pt[1], current_player.lat, current_player.lng) >= 8.0:
+                    if current_room.phase == "playing" and not current_room.paused and current_player.role == "hider" and not current_player.caught:
+                        if not was_out and is_out:
+                            if current_player.zone_shield_until <= now:
+                                current_room.add_event(
+                                    f"🚨 {current_player.name} è FUORI DALLA SAFE ZONE! Posizione visibile!",
+                                    "danger",
+                                )
+                        elif was_out and not is_out:
+                            if current_player.zone_shield_until <= now:
+                                current_room.add_event(f"✅ {current_player.name} è rientrato nella safe zone.", "info")
+
+                    # Check golden drop pickup (optional)
+                    if (
+                        current_room.settings.enable_drops
+                        and not current_room.paused
+                        and current_room.drop is not None
+                        and current_room.phase == "playing"
+                        and current_player.role == "hider"
+                        and not current_player.caught
+                    ):
+                        d_drop = haversine_m(
+                            current_player.lat,
+                            current_player.lng,
+                            current_room.drop["lat"],
+                            current_room.drop["lng"],
+                        )
+                        if d_drop <= 22.0:
+                            reward = current_room.drop["reward"]
+                            current_player.points += reward
+                            current_player.drops_collected += 1
+                            current_room.drop = None
+                            current_room.next_drop_at = now + 150
+                            current_room.add_event(f"💰 {current_player.name} ha preso la Cassa Punti (+{reward} pt)!", "quest")
+
+                    # Record trail breadcrumb during hiding/playing (max 120 points, >= 8m apart)
+                    if current_room.phase in ("hiding", "playing") and len(current_player.trail) < 120:
+                        if not current_player.trail:
                             current_player.trail.append([round(current_player.lat, 6), round(current_player.lng, 6)])
-
-                # Server-verified anti-drift GPS real meters & points (1 pt every 50m)
-                if current_room.phase in ("hiding", "playing") and not current_room.paused and not current_player.caught:
-                    acc_val = current_player.accuracy if current_player.accuracy is not None else 999.0
-                    # Only count distance when GPS accuracy is genuinely good (<= 25m)
-                    if acc_val <= 25.0:
-                        if current_player.anchor_lat is None or current_player.anchor_lng is None:
-                            current_player.anchor_lat = current_player.lat
-                            current_player.anchor_lng = current_player.lng
-                            current_player.anchor_at = now
-                            current_player.recent_anchors = [[current_player.lat, current_player.lng]]
                         else:
-                            move_m = haversine_m(
-                                current_player.anchor_lat,
-                                current_player.anchor_lng,
-                                current_player.lat,
-                                current_player.lng,
-                            )
-                            dt = max(0.5, now - current_player.anchor_at)
-                            speed = move_m / dt
-                            is_bike = current_room.settings.movement_mode == "bike"
-                            min_move = max(8.0, acc_val * 0.9)
-                            max_speed = 22.0 if is_bike else 10.0
+                            last_pt = current_player.trail[-1]
+                            if haversine_m(last_pt[0], last_pt[1], current_player.lat, current_player.lng) >= 8.0:
+                                current_player.trail.append([round(current_player.lat, 6), round(current_player.lng, 6)])
 
-                            # Reject bounce/drift back near any of the last 4 confirmed anchors
-                            near_recent = any(
-                                haversine_m(a[0], a[1], current_player.lat, current_player.lng) < 10.0
-                                for a in current_player.recent_anchors
-                            )
-
-                            if move_m >= min_move and not near_recent and 0.6 <= speed <= max_speed:
-                                # Cap per update to prevent GPS jump spikes
-                                capped_m = int(min(round(move_m), 45))
+                    # Server-verified anti-drift GPS real meters & points (1 pt every 50m)
+                    if current_room.phase in ("hiding", "playing") and not current_room.paused and not current_player.caught:
+                        acc_val = current_player.accuracy if current_player.accuracy is not None else 999.0
+                        # Only count distance when GPS accuracy is genuinely good (<= 25m)
+                        if acc_val <= 25.0:
+                            if current_player.anchor_lat is None or current_player.anchor_lng is None:
                                 current_player.anchor_lat = current_player.lat
                                 current_player.anchor_lng = current_player.lng
                                 current_player.anchor_at = now
-                                current_player.recent_anchors.append([current_player.lat, current_player.lng])
-                                if len(current_player.recent_anchors) > 4:
-                                    current_player.recent_anchors = current_player.recent_anchors[-4:]
+                                current_player.recent_anchors = [[current_player.lat, current_player.lng]]
+                            else:
+                                move_m = haversine_m(
+                                    current_player.anchor_lat,
+                                    current_player.anchor_lng,
+                                    current_player.lat,
+                                    current_player.lng,
+                                )
+                                dt = max(0.5, now - current_player.anchor_at)
+                                speed = move_m / dt
+                                is_bike = current_room.settings.movement_mode == "bike"
+                                min_move = max(8.0, acc_val * 0.9)
+                                max_speed = 22.0 if is_bike else 10.0
 
-                                current_player.steps += capped_m  # stored as verified real meters
-                                multiplier = 2 if current_player.turbo_until > now else 1
+                                # Reject bounce/drift back near any of the last 4 confirmed anchors
+                                near_recent = any(
+                                    haversine_m(a[0], a[1], current_player.lat, current_player.lng) < 10.0
+                                    for a in current_player.recent_anchors
+                                )
 
-                                # Distance bonus: ONLY +1 pt every 50 real meters (x2 with Turbo) -> immune to GPS drift!
-                                while current_player.steps >= current_player.dist_milestone:
-                                    current_player.dist_milestone += 50
-                                    current_player.points += 1 * multiplier
+                                if move_m >= min_move and not near_recent and 0.6 <= speed <= max_speed:
+                                    # Cap per update to prevent GPS jump spikes
+                                    capped_m = int(min(round(move_m), 45))
+                                    current_player.anchor_lat = current_player.lat
+                                    current_player.anchor_lng = current_player.lng
+                                    current_player.anchor_at = now
+                                    current_player.recent_anchors.append([current_player.lat, current_player.lng])
+                                    if len(current_player.recent_anchors) > 4:
+                                        current_player.recent_anchors = current_player.recent_anchors[-4:]
 
-                                evaluate_quests(current_room, current_player, now)
-                                # Check flash quest completion
-                                if (
-                                    current_room.settings.enable_flash_quests
-                                    and current_room.flash_quest
-                                    and current_room.flash_quest["ends_at"] > now
-                                    and current_player.id not in current_room.flash_quest["winners"]
-                                ):
-                                    fq = current_room.flash_quest
-                                    if (current_player.steps - current_player.flash_start_steps) >= fq["target"]:
-                                        fq["winners"].append(current_player.id)
-                                        current_player.points += fq["reward"]
-                                        current_room.add_event(f"⚡ {current_player.name} ha vinto la Sfida Lampo (+{fq['reward']} pt)!", "quest")
+                                    current_player.steps += capped_m  # stored as verified real meters
+                                    multiplier = 2 if current_player.turbo_until > now else 1
 
-                await broadcast_room(current_room)
+                                    # Distance bonus: ONLY +1 pt every 50 real meters (x2 with Turbo) -> immune to GPS drift!
+                                    while current_player.steps >= current_player.dist_milestone:
+                                        current_player.dist_milestone += 50
+                                        current_player.points += 1 * multiplier
 
-            elif action == "use_ability" and current_room and current_player:
-                if current_room.phase != "playing" or current_player.caught:
-                    continue
-                if current_room.paused:
-                    await send_json(ws, {"type": "toast", "message": "⏸️ Partita in pausa!"})
-                    continue
-                ability_id = data.get("ability_id")
-                cfg = ABILITY_CONFIG.get(ability_id)
-                if not cfg:
-                    continue
-                now = time.time()
-                if current_player.cooldowns.get(ability_id, 0.0) > now:
-                    await send_json(ws, {"type": "error", "message": "Abilità ancora in ricarica!"})
-                    continue
-                if current_player.points < cfg["cost"]:
-                    await send_json(ws, {"type": "error", "message": f"Servono {cfg['cost']} punti!"})
-                    continue
-                allowed_role = cfg.get("role")
-                if allowed_role and current_player.role != allowed_role:
-                    await send_json(ws, {"type": "error", "message": "Abilità riservata all'altro ruolo!"})
-                    continue
+                                    evaluate_quests(current_room, current_player, now)
+                                    # Check flash quest completion (hiders only)
+                                    if (
+                                        current_room.settings.enable_flash_quests
+                                        and current_player.role == "hider"
+                                        and current_room.flash_quest
+                                        and current_room.flash_quest["ends_at"] > now
+                                        and current_player.id not in current_room.flash_quest["winners"]
+                                    ):
+                                        fq = current_room.flash_quest
+                                        if (current_player.steps - current_player.flash_start_steps) >= fq["target"]:
+                                            fq["winners"].append(current_player.id)
+                                            current_player.points += fq["reward"]
+                                            current_room.add_event(f"⚡ {current_player.name} ha vinto la Sfida Lampo (+{fq['reward']} pt)!", "quest")
 
-                if ability_id == "ghost":
-                    current_player.points -= cfg["cost"]
-                    current_player.ghost_until = now + cfg["duration"]
-                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
-                    current_player.abilities_used += 1
-                    current_room.add_event(f"👻 Qualcuno ha attivato Oscura Posizione!", "ability")
+                    await broadcast_room(current_room)
 
-                elif ability_id == "reveal":
-                    target_id = data.get("target_id")
-                    target = current_room.players.get(target_id)
-                    if not target or target.id == current_player.id or target.caught or target.role != "hider":
-                        await send_json(ws, {"type": "error", "message": "Seleziona un nascondino valido da rivelare!"})
+                elif action == "use_ability" and current_room and current_player:
+                    if current_room.phase != "playing" or current_player.caught:
                         continue
-                    current_player.points -= cfg["cost"]
-                    target.revealed_until = now + cfg["duration"]
-                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
-                    current_player.abilities_used += 1
-                    current_room.add_event(
-                        f"🎯 {current_player.name} ha RIVELATO la posizione di {target.name} per {cfg['duration']}s!",
-                        "danger",
-                    )
-
-                elif ability_id == "radar":
-                    current_player.points -= cfg["cost"]
-                    current_player.radar_until = now + cfg["duration"]
-                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
-                    current_player.abilities_used += 1
-                    await send_json(ws, {"type": "toast", "message": "📡 Impulso Radar attivo per 15s!"})
-
-                elif ability_id == "decoy":
-                    if current_player.lat is None or current_player.lng is None:
-                        await send_json(ws, {"type": "error", "message": "GPS non ancora pronto!"})
+                    if current_room.paused:
+                        await send_json(ws, {"type": "toast", "message": "⏸️ Partita in pausa!"})
                         continue
-                    current_player.points -= cfg["cost"]
-                    current_player.abilities_used += 1
-                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
-                    # Place decoy 75-135m away in a random direction
-                    dist_m = random.uniform(75.0, min(135.0, max(85.0, current_room.current_radius * 0.6)))
-                    ang = random.uniform(0, 2 * math.pi)
-                    d_lat, d_lng = offset_latlng(current_player.lat, current_player.lng, dist_m, ang)
-                    current_player.decoy_lat = d_lat
-                    current_player.decoy_lng = d_lng
-                    current_player.decoy_until = now + cfg["duration"]
-                    current_room.add_event("🎭 Qualcuno ha piazzato un Falso Segnale!", "ability")
-
-                elif ability_id == "turbo":
-                    current_player.points -= cfg["cost"]
-                    current_player.turbo_until = now + cfg["duration"]
-                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
-                    current_player.abilities_used += 1
-                    await send_json(ws, {"type": "toast", "message": "⚡ Turbo Punti x2 attivo per 60s!"})
-
-                elif ability_id == "zone_shield":
-                    current_player.points -= cfg["cost"]
-                    current_player.zone_shield_until = now + cfg["duration"]
-                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
-                    current_player.abilities_used += 1
-                    await send_json(ws, {"type": "toast", "message": "🛡️ Scudo Zona attivo per 30s!"})
-
-                elif ability_id == "fog":
-                    current_player.points -= cfg["cost"]
-                    current_room.fog_until = max(current_room.fog_until, now + cfg["duration"])
-                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
-                    current_player.abilities_used += 1
-                    current_room.add_event(f"🌫️ NEBBIA DI GUERRA! La mappa dei cercatori è oscurata per {cfg['duration']}s!", "ability")
-                    if current_player.lat is not None and current_player.lng is not None:
-                        off_lat, off_lng = offset_latlng(current_player.lat, current_player.lng, random.uniform(15, 45), random.uniform(0, 2 * math.pi))
-                        current_room.clues.append({
-                            "id": str(uuid.uuid4())[:8],
-                            "lat": off_lat,
-                            "lng": off_lng,
-                            "radius": 90,
-                            "label": "✨ Impronta (Nebbia)",
-                            "expires_at": now + 25,
-                        })
-
-                elif ability_id == "scan":
-                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
-                    current_player.abilities_used += 1
-                    updated = 0
-                    for p in current_room.players.values():
-                        if p.role == "hider" and not p.caught and p.lat is not None and p.ghost_until <= now:
-                            p.ping_lat = p.lat
-                            p.ping_lng = p.lng
-                            p.ping_at = now
-                            updated += 1
-                    current_room.add_event(f"🔎 {current_player.name} ha lanciato un Impulso Cercatore!", "warn")
-                    await send_json(ws, {"type": "toast", "message": f"🔎 Ping aggiornato per {updated} nascondini!"})
-
-                elif ability_id == "siren":
-                    target_id = data.get("target_id")
-                    target = current_room.players.get(target_id)
-                    if not target or target.id == current_player.id or target.caught:
-                        await send_json(ws, {"type": "error", "message": "Seleziona un giocatore valido per la sirena!"})
+                    ability_id = data.get("ability_id")
+                    cfg = ABILITY_CONFIG.get(ability_id)
+                    if not cfg:
                         continue
-                    current_player.points -= cfg["cost"]
-                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
-                    current_player.abilities_used += 1
-                    current_room.add_event(
-                        f"🔊 SIRENA! {current_player.name} ha fatto suonare l'allarme sul telefono di {target.name}!",
-                        "danger",
-                    )
-                    if target.ws is not None and not target.ws.closed:
+                    now = time.time()
+                    if current_player.cooldowns.get(ability_id, 0.0) > now:
+                        await send_json(ws, {"type": "error", "message": "Abilità ancora in ricarica!"})
+                        continue
+                    if current_player.points < cfg["cost"]:
+                        await send_json(ws, {"type": "error", "message": f"Servono {cfg['cost']} punti!"})
+                        continue
+                    allowed_role = cfg.get("role")
+                    if allowed_role and current_player.role != allowed_role:
+                        await send_json(ws, {"type": "error", "message": "Abilità riservata all'altro ruolo!"})
+                        continue
+
+                    if ability_id == "ghost":
+                        current_player.points -= cfg["cost"]
+                        current_player.ghost_until = now + cfg["duration"]
+                        current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                        current_player.abilities_used += 1
+                        current_room.add_event(f"👻 Qualcuno ha attivato Oscura Posizione!", "ability")
+
+                    elif ability_id == "reveal":
+                        target_id = data.get("target_id")
+                        target = current_room.players.get(target_id)
+                        if not target or target.id == current_player.id or target.caught or target.role != "hider":
+                            await send_json(ws, {"type": "error", "message": "Seleziona un nascondino valido da rivelare!"})
+                            continue
+                        current_player.points -= cfg["cost"]
+                        target.revealed_until = now + cfg["duration"]
+                        current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                        current_player.abilities_used += 1
+                        current_room.add_event(
+                            f"🎯 {current_player.name} ha RIVELATO la posizione di {target.name} per {cfg['duration']}s!",
+                            "danger",
+                        )
+
+                    elif ability_id == "radar":
+                        current_player.points -= cfg["cost"]
+                        current_player.radar_until = now + cfg["duration"]
+                        current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                        current_player.abilities_used += 1
+                        await send_json(ws, {"type": "toast", "message": "📡 Impulso Radar attivo per 15s!"})
+
+                    elif ability_id == "decoy":
+                        if current_player.lat is None or current_player.lng is None:
+                            await send_json(ws, {"type": "error", "message": "GPS non ancora pronto!"})
+                            continue
+                        current_player.points -= cfg["cost"]
+                        current_player.abilities_used += 1
+                        current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                        # Place decoy scaled to current safe zone radius, kept inside safe zone if caster is inside
+                        max_d = max(25.0, min(135.0, current_room.current_radius * 0.65))
+                        min_d = min(75.0, max_d * 0.45)
+                        dist_m = random.uniform(min_d, max_d)
+                        d_lat, d_lng = offset_latlng(current_player.lat, current_player.lng, dist_m, random.uniform(0, 2 * math.pi))
+                        if haversine_m(d_lat, d_lng, current_room.settings.center_lat, current_room.settings.center_lng) > current_room.current_radius * 0.9:
+                            # Fallback: place inside safe zone on a random ring
+                            r_in = max(12.0, current_room.current_radius * 0.7) * math.sqrt(random.random())
+                            d_lat, d_lng = offset_latlng(current_room.settings.center_lat, current_room.settings.center_lng, r_in, random.uniform(0, 2 * math.pi))
+                        current_player.decoy_lat = d_lat
+                        current_player.decoy_lng = d_lng
+                        current_player.decoy_until = now + cfg["duration"]
+                        current_room.add_event("🎭 Qualcuno ha piazzato un Falso Segnale!", "ability")
+
+                    elif ability_id == "turbo":
+                        current_player.points -= cfg["cost"]
+                        current_player.turbo_until = now + cfg["duration"]
+                        current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                        current_player.abilities_used += 1
+                        await send_json(ws, {"type": "toast", "message": "⚡ Turbo Punti x2 attivo per 60s!"})
+
+                    elif ability_id == "zone_shield":
+                        current_player.points -= cfg["cost"]
+                        current_player.zone_shield_until = now + cfg["duration"]
+                        current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                        current_player.abilities_used += 1
+                        await send_json(ws, {"type": "toast", "message": "🛡️ Scudo Zona attivo per 30s!"})
+
+                    elif ability_id == "fog":
+                        current_player.points -= cfg["cost"]
+                        current_room.fog_until = max(current_room.fog_until, now + cfg["duration"])
+                        current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                        current_player.abilities_used += 1
+                        current_room.add_event(f"🌫️ NEBBIA DI GUERRA! La mappa dei cercatori è oscurata per {cfg['duration']}s!", "ability")
+                        if current_player.lat is not None and current_player.lng is not None:
+                            off_lat, off_lng = offset_latlng(current_player.lat, current_player.lng, random.uniform(15, 45), random.uniform(0, 2 * math.pi))
+                            current_room.clues.append({
+                                "id": str(uuid.uuid4())[:8],
+                                "lat": off_lat,
+                                "lng": off_lng,
+                                "radius": 90,
+                                "label": "✨ Impronta (Nebbia)",
+                                "expires_at": now + 25,
+                            })
+
+                    elif ability_id == "scan":
+                        if current_room.fog_until > now:
+                            await send_json(ws, {"type": "toast", "message": "🌫️ Impossibile usare l'Impulso durante la Nebbia di Guerra!"})
+                            continue
+                        current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                        current_player.abilities_used += 1
+                        updated = 0
+                        for p in current_room.players.values():
+                            if p.role == "hider" and not p.caught and p.lat is not None and p.ghost_until <= now:
+                                p.ping_lat = p.lat
+                                p.ping_lng = p.lng
+                                p.ping_at = now
+                                updated += 1
+                        current_room.add_event(f"🔎 {current_player.name} ha lanciato un Impulso Cercatore!", "warn")
+                        await send_json(ws, {"type": "toast", "message": f"🔎 Ping aggiornato per {updated} nascondini!"})
+
+                    elif ability_id == "siren":
+                        target_id = data.get("target_id")
+                        target = current_room.players.get(target_id)
+                        if not target or target.id == current_player.id or target.caught:
+                            await send_json(ws, {"type": "error", "message": "Seleziona un giocatore valido per la sirena!"})
+                            continue
+                        if target.ws is None or target.ws.closed:
+                            await send_json(ws, {"type": "error", "message": f"{target.name} è momentaneamente disconnesso: punti non spesi!"})
+                            continue
+                        current_player.points -= cfg["cost"]
+                        current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                        current_player.abilities_used += 1
+                        current_room.add_event(
+                            f"🔊 SIRENA! {current_player.name} ha fatto suonare l'allarme sul telefono di {target.name}!",
+                            "danger",
+                        )
                         await send_json(target.ws, {
                             "type": "siren",
                             "from_name": current_player.name,
                             "duration": cfg["duration"],
                         })
-                    await send_json(ws, {"type": "toast", "message": f"🔊 Sirena attivata su {target.name}!"})
-                    if current_player.lat is not None and current_player.lng is not None:
-                        off_lat, off_lng = offset_latlng(current_player.lat, current_player.lng, random.uniform(15, 45), random.uniform(0, 2 * math.pi))
-                        current_room.clues.append({
-                            "id": str(uuid.uuid4())[:8],
-                            "lat": off_lat,
-                            "lng": off_lng,
-                            "radius": 90,
-                            "label": "✨ Impronta (Sirena)",
-                            "expires_at": now + 20,
-                        })
+                        await send_json(ws, {"type": "toast", "message": f"🔊 Sirena attivata su {target.name}!"})
+                        if current_player.lat is not None and current_player.lng is not None:
+                            off_lat, off_lng = offset_latlng(current_player.lat, current_player.lng, random.uniform(15, 45), random.uniform(0, 2 * math.pi))
+                            current_room.clues.append({
+                                "id": str(uuid.uuid4())[:8],
+                                "lat": off_lat,
+                                "lng": off_lng,
+                                "radius": 90,
+                                "label": "✨ Impronta (Sirena)",
+                                "expires_at": now + 20,
+                            })
 
-                await broadcast_room(current_room)
-
-            elif action == "gift_points" and current_room and current_player:
-                if current_room.phase != "playing" or current_room.paused or current_player.role != "hider" or current_player.caught:
-                    continue
-                target_id = data.get("target_id")
-                amount = int(data.get("amount") or 50)
-                if amount <= 0 or amount > 500:
-                    continue
-                target = current_room.players.get(target_id)
-                if not target or target.id == current_player.id or target.role != "hider" or target.caught:
-                    await send_json(ws, {"type": "error", "message": "Puoi regalare punti solo a un altro nascondino attivo!"})
-                    continue
-                if current_player.points < amount:
-                    await send_json(ws, {"type": "error", "message": f"Ti servono almeno {amount} punti!"})
-                    continue
-                current_player.points -= amount
-                target.points += amount
-                current_room.add_event(f"🤝 {current_player.name} ha regalato {amount} pt a {target.name}!", "quest")
-                if target.ws is not None and not target.ws.closed:
-                    await send_json(target.ws, {"type": "toast", "message": f"🎁 {current_player.name} ti ha regalato +{amount} pt!"})
-                await broadcast_room(current_room)
-
-            elif action == "send_quick_msg" and current_room and current_player:
-                if not current_room.settings.enable_quick_chat:
-                    continue
-                text = (data.get("text") or "").strip()
-                if text not in QUICK_MESSAGES:
-                    continue
-                current_room.add_event(f"💬 {current_player.name}: {text}", "info")
-                await broadcast_room(current_room)
-
-            elif action == "catch_player" and current_room and current_player:
-                if current_room.phase not in ("hiding", "playing") or current_room.paused:
-                    continue
-                target_id = data.get("target_id")
-                target = current_room.players.get(target_id)
-                if not target or target.role != "hider" or target.caught:
-                    continue
-                # Seeker, Host, or the Hider themselves can confirm catch
-                if current_player.role == "seeker" or current_player.is_host or current_player.id == target.id:
-                    if current_player.role == "seeker" and current_player.id != target.id:
-                        current_player.catches += 1
-                    if current_room.settings.enable_infection:
-                        target.role = "seeker"
-                        target.caught = False
-                        current_room.add_event(f"🧟 INFEZIONE! {target.name} è stato preso ed è ora un CERCATORE!", "danger")
-                    else:
-                        target.caught = True
-                        current_room.add_event(f"🚨 {target.name} è stato CATTURATO!", "danger")
-                    check_victory(current_room)
                     await broadcast_room(current_room)
+
+                elif action == "gift_points" and current_room and current_player:
+                    if current_room.phase != "playing" or current_room.paused or current_player.role != "hider" or current_player.caught:
+                        continue
+                    target_id = data.get("target_id")
+                    amount = int(data.get("amount") or 50)
+                    if amount <= 0 or amount > 500:
+                        continue
+                    target = current_room.players.get(target_id)
+                    if not target or target.id == current_player.id or target.role != "hider" or target.caught:
+                        await send_json(ws, {"type": "error", "message": "Puoi regalare punti solo a un altro nascondino attivo!"})
+                        continue
+                    if current_player.points < amount:
+                        await send_json(ws, {"type": "error", "message": f"Ti servono almeno {amount} punti!"})
+                        continue
+                    current_player.points -= amount
+                    target.points += amount
+                    current_room.add_event(f"🤝 {current_player.name} ha regalato {amount} pt a {target.name}!", "quest")
+                    if target.ws is not None and not target.ws.closed:
+                        await send_json(target.ws, {"type": "toast", "message": f"🎁 {current_player.name} ti ha regalato +{amount} pt!"})
+                    await broadcast_room(current_room)
+
+                elif action == "send_quick_msg" and current_room and current_player:
+                    if not current_room.settings.enable_quick_chat:
+                        continue
+                    text = (data.get("text") or "").strip()
+                    if text not in QUICK_MESSAGES:
+                        continue
+                    current_room.add_event(f"💬 {current_player.name}: {text}", "info")
+                    await broadcast_room(current_room)
+
+                elif action == "catch_player" and current_room and current_player:
+                    if current_room.phase not in ("hiding", "playing") or current_room.paused:
+                        continue
+                    target_id = data.get("target_id")
+                    target = current_room.players.get(target_id)
+                    if not target or target.role != "hider" or target.caught:
+                        continue
+                    # Seeker, Host, or the Hider themselves can confirm catch
+                    if current_player.role == "seeker" or current_player.is_host or current_player.id == target.id:
+                        if current_player.role == "seeker" and current_player.id != target.id:
+                            current_player.catches += 1
+                        if current_room.settings.enable_infection:
+                            target.role = "seeker"
+                            target.caught = False
+                            current_room.add_event(f"🧟 INFEZIONE! {target.name} è stato preso ed è ora un CERCATORE!", "danger")
+                        else:
+                            target.caught = True
+                            current_room.add_event(f"🚨 {target.name} è stato CATTURATO!", "danger")
+                        # Clear old hider active effects, decoy, and cooldowns upon capture/infection
+                        target.ghost_until = 0.0
+                        target.revealed_until = 0.0
+                        target.radar_until = 0.0
+                        target.turbo_until = 0.0
+                        target.zone_shield_until = 0.0
+                        target.decoy_until = 0.0
+                        target.decoy_lat = None
+                        target.decoy_lng = None
+                        target.cooldowns = {}
+                        check_victory(current_room)
+                        await broadcast_room(current_room)
+            except (ValueError, TypeError, KeyError):
+                continue
 
     except Exception:
         pass
     finally:
-        if current_room and current_player:
+        # Only mark disconnected if THIS socket is still the active one (prevents reconnect race!)
+        if current_room and current_player and current_player.ws is ws:
             current_player.connected = False
             current_player.ws = None
             await broadcast_room(current_room)
