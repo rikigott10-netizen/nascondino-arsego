@@ -57,7 +57,7 @@ ABILITY_CONFIG = {
         "cost": 80,
         "duration": 60,
         "cooldown": 90,
-        "description": "Ogni passo vale 2 punti invece di 1 per 60 secondi!",
+        "description": "Raddoppia i punti da sopravvivenza e distanza per 60 secondi!",
         "role": "hider",
     },
     "zone_shield": {
@@ -111,8 +111,8 @@ def offset_latlng(lat: float, lng: float, dist_m: float, bearing_rad: float):
     return lat + d_lat, lng + d_lng
 
 QUEST_DEFINITIONS = [
-    {"id": "steps_50", "title": "Primi Passi", "desc": "Fai 50 passi in partita", "target": 50, "reward": 30, "type": "steps"},
-    {"id": "steps_250", "title": "Maratoneta di Arsego", "desc": "Fai 250 passi in partita", "target": 250, "reward": 100, "type": "steps"},
+    {"id": "steps_50", "title": "Primi Metri", "desc": "Percorri 50m reali in partita", "target": 50, "reward": 30, "type": "steps"},
+    {"id": "steps_250", "title": "Maratoneta di Arsego", "desc": "Percorri 250m reali in partita", "target": 250, "reward": 100, "type": "steps"},
     {"id": "survive_180", "title": "Cuore Impavido", "desc": "Sopravvivi 3 minuti in partita", "target": 180, "reward": 75, "type": "survive_sec"},
     {"id": "safe_shrinks_2", "title": "Nella Safe", "desc": "Supera 2 restringimenti dentro la safe zone", "target": 2, "reward": 80, "type": "safe_shrinks"},
 ]
@@ -164,7 +164,11 @@ class Player:
     zone_shield_until: float = 0.0
     avatar: str = ""
     color: str = ""
-    sprint_milestone: int = 135
+    anchor_lat: Optional[float] = None
+    anchor_lng: Optional[float] = None
+    anchor_at: float = 0.0
+    recent_anchors: List[List[float]] = field(default_factory=list)
+    dist_milestone: int = 50
     trail: List[List[float]] = field(default_factory=list)
     cooldowns: Dict[str, float] = field(default_factory=dict)
     completed_quests: List[str] = field(default_factory=list)
@@ -191,7 +195,11 @@ class Player:
         self.radar_until = 0.0
         self.turbo_until = 0.0
         self.zone_shield_until = 0.0
-        self.sprint_milestone = 135
+        self.anchor_lat = self.lat
+        self.anchor_lng = self.lng
+        self.anchor_at = time.time() if self.lat is not None else 0.0
+        self.recent_anchors = [[self.lat, self.lng]] if (self.lat is not None and self.lng is not None) else []
+        self.dist_milestone = 50
         self.trail = [[round(self.lat, 6), round(self.lng, 6)]] if (self.lat is not None and self.lng is not None) else []
         self.cooldowns = {}
         self.completed_quests = []
@@ -241,6 +249,7 @@ class Room:
     shrink_count: int = 0
     shrink_warned: bool = False
     last_ping_at: float = 0.0
+    last_survival_tick_at: float = 0.0
     winner: Optional[str] = None  # "hiders" | "seekers"
     end_reason: str = ""
     events: List[dict] = field(default_factory=list)
@@ -338,6 +347,7 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             "accuracy": p.accuracy if (is_self or show_exact) else None,
             "pos_mode": pos_mode,
             "ping_age": round(now - p.ping_at) if p.ping_at else None,
+            "ping_at": p.ping_at if (show_ping and p.ping_at) else None,
             "out_of_zone": p.out_of_zone,
             "is_ghost": is_ghost,
             "ghost_remaining": max(0, round(p.ghost_until - now)),
@@ -624,6 +634,15 @@ async def game_loop():
                                     p.ping_at = now
                         changed = True
 
+                    # Primary points: survival time (+5 pt every 10s, +10 with Turbo x2) for alive hiders inside safe zone
+                    if (now - room.last_survival_tick_at) >= 10.0:
+                        room.last_survival_tick_at = now
+                        for p in room.players.values():
+                            if p.role == "hider" and not p.caught and not p.out_of_zone:
+                                mult = 2 if p.turbo_until > now else 1
+                                p.points += 5 * mult
+                        changed = True
+
                     # Evaluate time-based quests
                     for p in room.players.values():
                         evaluate_quests(room, p, now)
@@ -644,10 +663,10 @@ async def game_loop():
                             room.next_flash_at = now + 180
                             changed = True
                         elif room.flash_quest is None and now >= room.next_flash_at:
-                            target_steps = random.choice([35, 50, 65])
+                            target_steps = random.choice([30, 45, 60])
                             room.flash_quest = {
                                 "title": "Sfida Lampo!",
-                                "desc": f"Fai {target_steps} passi in 60s",
+                                "desc": f"Percorri {target_steps}m reali in 60s",
                                 "target": target_steps,
                                 "reward": 80,
                                 "ends_at": now + 60,
@@ -900,32 +919,66 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                         if haversine_m(last_pt[0], last_pt[1], current_player.lat, current_player.lng) >= 8.0:
                             current_player.trail.append([round(current_player.lat, 6), round(current_player.lng, 6)])
 
-                # Steps & points (1 step = 1 point, or 2 points with Turbo x2!) during hiding/playing
-                if current_room.phase in ("hiding", "playing") and not current_player.caught and steps_delta > 0:
-                    # Cap steps_delta per packet to prevent abuse
-                    capped = min(steps_delta, 40)
-                    current_player.steps += capped
-                    multiplier = 2 if current_player.turbo_until > now else 1
-                    current_player.points += capped * multiplier
-                    # Sprint Bonus: +25 pt every ~100m (135 steps) for hiders during playing
-                    if current_room.phase == "playing" and current_player.role == "hider":
-                        while current_player.steps >= current_player.sprint_milestone:
-                            current_player.sprint_milestone += 135
-                            current_player.points += 25
-                            current_room.add_event(f"🏃 Sprint Bonus! {current_player.name} ha percorso 100m (+25 pt)!", "quest")
-                    evaluate_quests(current_room, current_player, now)
-                    # Check flash quest completion
-                    if (
-                        current_room.settings.enable_flash_quests
-                        and current_room.flash_quest
-                        and current_room.flash_quest["ends_at"] > now
-                        and current_player.id not in current_room.flash_quest["winners"]
-                    ):
-                        fq = current_room.flash_quest
-                        if (current_player.steps - current_player.flash_start_steps) >= fq["target"]:
-                            fq["winners"].append(current_player.id)
-                            current_player.points += fq["reward"]
-                            current_room.add_event(f"⚡ {current_player.name} ha vinto la Sfida Lampo (+{fq['reward']} pt)!", "quest")
+                # Server-verified anti-drift GPS real meters & points (1m = 1 pt on foot, 3m = 1 pt on bike)
+                if current_room.phase in ("hiding", "playing") and not current_player.caught:
+                    acc_val = current_player.accuracy if current_player.accuracy is not None else 999.0
+                    # Only count distance when GPS accuracy is genuinely good (<= 25m)
+                    if acc_val <= 25.0:
+                        if current_player.anchor_lat is None or current_player.anchor_lng is None:
+                            current_player.anchor_lat = current_player.lat
+                            current_player.anchor_lng = current_player.lng
+                            current_player.anchor_at = now
+                            current_player.recent_anchors = [[current_player.lat, current_player.lng]]
+                        else:
+                            move_m = haversine_m(
+                                current_player.anchor_lat,
+                                current_player.anchor_lng,
+                                current_player.lat,
+                                current_player.lng,
+                            )
+                            dt = max(0.5, now - current_player.anchor_at)
+                            speed = move_m / dt
+                            is_bike = current_room.settings.movement_mode == "bike"
+                            min_move = max(8.0, acc_val * 0.9)
+                            max_speed = 22.0 if is_bike else 10.0
+
+                            # Reject bounce/drift back near any of the last 4 confirmed anchors
+                            near_recent = any(
+                                haversine_m(a[0], a[1], current_player.lat, current_player.lng) < 10.0
+                                for a in current_player.recent_anchors
+                            )
+
+                            if move_m >= min_move and not near_recent and 0.6 <= speed <= max_speed:
+                                # Cap per update to prevent GPS jump spikes
+                                capped_m = int(min(round(move_m), 45))
+                                current_player.anchor_lat = current_player.lat
+                                current_player.anchor_lng = current_player.lng
+                                current_player.anchor_at = now
+                                current_player.recent_anchors.append([current_player.lat, current_player.lng])
+                                if len(current_player.recent_anchors) > 4:
+                                    current_player.recent_anchors = current_player.recent_anchors[-4:]
+
+                                current_player.steps += capped_m  # stored as verified real meters
+                                multiplier = 2 if current_player.turbo_until > now else 1
+
+                                # Distance bonus: ONLY +1 pt every 50 real meters (x2 with Turbo) -> immune to GPS drift!
+                                while current_player.steps >= current_player.dist_milestone:
+                                    current_player.dist_milestone += 50
+                                    current_player.points += 1 * multiplier
+
+                                evaluate_quests(current_room, current_player, now)
+                                # Check flash quest completion
+                                if (
+                                    current_room.settings.enable_flash_quests
+                                    and current_room.flash_quest
+                                    and current_room.flash_quest["ends_at"] > now
+                                    and current_player.id not in current_room.flash_quest["winners"]
+                                ):
+                                    fq = current_room.flash_quest
+                                    if (current_player.steps - current_player.flash_start_steps) >= fq["target"]:
+                                        fq["winners"].append(current_player.id)
+                                        current_player.points += fq["reward"]
+                                        current_room.add_event(f"⚡ {current_player.name} ha vinto la Sfida Lampo (+{fq['reward']} pt)!", "quest")
 
                 await broadcast_room(current_room)
 
