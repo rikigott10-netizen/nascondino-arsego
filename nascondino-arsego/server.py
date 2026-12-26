@@ -65,6 +65,14 @@ ABILITY_CONFIG = {
         "description": "Gratis! Aggiorna subito la posizione di tutti i nascondini (tranne chi usa Oscura Posizione).",
         "role": "seeker",
     },
+    "siren": {
+        "name": "Sirena Trappola",
+        "cost": 60,
+        "duration": 4,
+        "cooldown": 50,
+        "description": "Fa suonare un allarme fortissimo per 4s sul telefono di un altro giocatore a tua scelta!",
+        "role": "hider",
+    },
 }
 
 QUICK_MESSAGES = [
@@ -934,6 +942,27 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                             updated += 1
                     current_room.add_event(f"🔎 {current_player.name} ha lanciato un Impulso Cercatore!", "warn")
                     await send_json(ws, {"type": "toast", "message": f"🔎 Ping aggiornato per {updated} nascondini!"})
+
+                elif ability_id == "siren":
+                    target_id = data.get("target_id")
+                    target = current_room.players.get(target_id)
+                    if not target or target.id == current_player.id or target.caught:
+                        await send_json(ws, {"type": "error", "message": "Seleziona un giocatore valido per la sirena!"})
+                        continue
+                    current_player.points -= cfg["cost"]
+                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                    current_player.abilities_used += 1
+                    current_room.add_event(
+                        f"🔊 SIRENA! {current_player.name} ha fatto suonare l'allarme sul telefono di {target.name}!",
+                        "danger",
+                    )
+                    if target.ws is not None and not target.ws.closed:
+                        await send_json(target.ws, {
+                            "type": "siren",
+                            "from_name": current_player.name,
+                            "duration": cfg["duration"],
+                        })
+                    await send_json(ws, {"type": "toast", "message": f"🔊 Sirena attivata su {target.name}!"})
 
                 await broadcast_room(current_room)
 
