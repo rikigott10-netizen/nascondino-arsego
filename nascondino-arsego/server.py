@@ -26,13 +26,15 @@ ABILITY_CONFIG = {
         "duration": 45,
         "cooldown": 60,
         "description": "Non aggiorna la tua posizione ai cercatori per 45s.",
+        "role": "hider",
     },
     "reveal": {
         "name": "Rivela Bersaglio",
         "cost": 200,
         "duration": 20,
         "cooldown": 45,
-        "description": "Mostra la posizione esatta di un altro giocatore ai cercatori per 20s.",
+        "description": "Mostra la posizione esatta di un altro nascondino ai cercatori per 20s.",
+        "role": "hider",
     },
     "radar": {
         "name": "Impulso Radar",
@@ -40,6 +42,7 @@ ABILITY_CONFIG = {
         "duration": 15,
         "cooldown": 35,
         "description": "Mostra distanza e direzione esatta di tutti i cercatori per 15s.",
+        "role": "hider",
     },
     "decoy": {
         "name": "Falso Segnale",
