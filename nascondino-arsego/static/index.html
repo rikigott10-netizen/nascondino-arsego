@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=27" />
+  <link rel="stylesheet" href="/static/style.css?v=29" />
 </head>
 <body>
   <!-- HOME / JOIN SCREEN -->
@@ -68,7 +68,7 @@
           <span class="copy-ico">📋</span>
         </button>
 
-        <div id="hud-role-badge" class="pill pill-role hider">nascondino</div>
+        <div id="hud-role-badge" class="pill pill-role hider">Nascondino</div>
 
         <div id="hud-gps-badge" class="pill pill-gps warn" title="Precisione GPS">
           📍 <span id="gps-acc-text">GPS...</span>
@@ -92,6 +92,11 @@
           <span class="stat-label">PUNTI / METRI</span>
           <strong class="stat-val">⚡ <span id="hud-points">0</span> <small>(<span id="hud-steps">0</span>m)</small></strong>
         </div>
+      </div>
+
+      <div id="pause-banner" class="alert-banner hidden" style="background:rgba(245,158,11,0.94);border:1px solid #fde68a;color:#111827;">
+        ⏸️ PARTITA IN PAUSA
+        <button id="btn-resume-inline" class="btn btn-primary btn-sm hidden" style="margin-left:8px;padding:4px 10px;">▶️ Riprendi</button>
       </div>
 
       <div id="out-of-zone-banner" class="alert-banner danger hidden">
@@ -127,6 +132,11 @@
         ⏳ In attesa che l'host avvii la partita...
       </div>
     </div>
+
+    <!-- Floating button to restore end banner while inspecting replay trails -->
+    <button id="btn-show-end-banner" class="btn btn-primary btn-sm hidden" style="position:absolute;top:148px;left:50%;transform:translateX(-50%);z-index:660;">
+      🏆 Torna al Podio
+    </button>
 
     <!-- End Game Banner -->
     <div id="end-banner" class="end-banner hidden">
@@ -202,6 +212,6 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate.js" crossorigin=""></script>
-  <script src="/static/app.js?v=27"></script>
+  <script src="/static/app.js?v=29"></script>
 </body>
 </html>

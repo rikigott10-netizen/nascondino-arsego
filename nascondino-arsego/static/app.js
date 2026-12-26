@@ -426,11 +426,21 @@ function enterGameScreen() {
 
 async function requestWakeLock() {
   try {
-    if ("wakeLock" in navigator && !state.wakeLock) {
+    if ("wakeLock" in navigator) {
       state.wakeLock = await navigator.wakeLock.request("screen");
+      state.wakeLock.addEventListener("release", () => {
+        state.wakeLock = null;
+      });
     }
   } catch (_) {}
 }
+
+// Re-acquire WakeLock automatically whenever the user returns from Instagram/calls
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && $("game-screen").classList.contains("active")) {
+    requestWakeLock();
+  }
+});
 
 // Exact Web Mercator diameter in CSS pixels for a geographic radius (in meters)
 function radiusMetersToDiameterPx(lat, radiusM, zoom) {
@@ -707,11 +717,38 @@ function renderGameState() {
     roleBadge.className = "pill pill-role hider";
   }
 
-  // Out of zone banner
+  // Pause banner (with inline Resume button for host)
+  const pauseBanner = $("pause-banner");
+  const resumeInline = $("btn-resume-inline");
+  if (pauseBanner) {
+    if (room.paused && (room.phase === "hiding" || room.phase === "playing")) {
+      pauseBanner.classList.remove("hidden");
+      if (resumeInline) {
+        if (self.is_host) resumeInline.classList.remove("hidden");
+        else resumeInline.classList.add("hidden");
+      }
+    } else {
+      pauseBanner.classList.add("hidden");
+    }
+  }
+
+  // Out of zone banner (respects Scudo Zona!)
+  const outBanner = $("out-of-zone-banner");
   if (self.out_of_zone && self.role === "hider" && !self.caught && room.phase === "playing") {
-    $("out-of-zone-banner").classList.remove("hidden");
+    if (self.zone_shield_remaining > 0) {
+      outBanner.textContent = `🛡️ Fuori dalla safe, ma PROTETTO da Scudo Zona (${self.zone_shield_remaining}s)!`;
+      outBanner.className = "alert-banner";
+      outBanner.style.background = "rgba(59, 130, 246, 0.9)";
+      outBanner.style.border = "1px solid #93c5fd";
+    } else {
+      outBanner.textContent = "🚨 SEI FUORI DALLA SAFE ZONE! I cercatori vedono la tua posizione esatta!";
+      outBanner.className = "alert-banner danger";
+      outBanner.style.background = "";
+      outBanner.style.border = "";
+    }
+    outBanner.classList.remove("hidden");
   } else {
-    $("out-of-zone-banner").classList.add("hidden");
+    outBanner.classList.add("hidden");
   }
 
   // Active effects bar
@@ -809,9 +846,14 @@ function renderGameState() {
     $("lobby-bar").classList.add("hidden");
   }
 
-  // End banner & optional stats leaderboard
+  // End banner & optional stats leaderboard (keep hidden while user inspects replay trails)
   if (room.phase === "ended") {
-    $("end-banner").classList.remove("hidden");
+    if (!state.showingTrails) {
+      $("end-banner").classList.remove("hidden");
+      $("btn-show-end-banner")?.classList.add("hidden");
+    } else {
+      $("btn-show-end-banner")?.classList.remove("hidden");
+    }
     $("end-title").textContent = room.winner === "seekers" ? "🚨 Vincono i Cercatori!" : "🎉 Vincono i Nascondini!";
     $("end-reason").textContent = room.end_reason;
     const statsEl = $("end-stats");
@@ -847,6 +889,7 @@ function renderGameState() {
     }
   } else {
     $("end-banner").classList.add("hidden");
+    $("btn-show-end-banner")?.classList.add("hidden");
     if (state.showingTrails) clearReplayTrails();
   }
 
@@ -881,7 +924,8 @@ function updateTimers() {
   const gs = state.gameState;
   if (!gs) return;
   const { room } = gs;
-  const estNow = Date.now() / 1000 + state.serverOffset;
+  // Freeze countdown visually while room is paused!
+  const estNow = room.paused && room.paused_at ? room.paused_at : Date.now() / 1000 + state.serverOffset;
 
   let phaseText = "";
   let mainText = "";
@@ -892,12 +936,12 @@ function updateTimers() {
     mainText = `${room.settings.match_duration_min}:00`;
     shrinkText = `${room.settings.shrink_interval_min}:00`;
   } else if (room.phase === "hiding") {
-    phaseText = "NASCONDITI!";
+    phaseText = room.paused ? "IN PAUSA" : "NASCONDITI!";
     const rem = Math.ceil(room.settings.hide_time_sec - (estNow - room.phase_started_at));
     mainText = formatTimer(rem);
     shrinkText = "--:--";
   } else if (room.phase === "playing") {
-    phaseText = "IN CORSO";
+    phaseText = room.paused ? "IN PAUSA" : "IN CORSO";
     mainText = formatTimer(Math.ceil(room.match_ends_at - estNow));
     shrinkText = formatTimer(Math.ceil(room.next_shrink_at - estNow));
   } else {
@@ -928,7 +972,7 @@ function updateTimers() {
   }
   const pWarn = $("pocket-warn");
   if (pWarn && gs.self) {
-    if (gs.self.out_of_zone && gs.self.role === "hider" && !gs.self.caught && room.phase === "playing") {
+    if (gs.self.out_of_zone && gs.self.role === "hider" && !gs.self.caught && room.phase === "playing" && !(gs.self.zone_shield_remaining > 0)) {
       pWarn.classList.remove("hidden");
     } else {
       pWarn.classList.add("hidden");
@@ -980,20 +1024,21 @@ function updateMapEntities(room, self, players) {
 
     let dotClass = p.caught ? "caught" : p.role;
     if (isSelf) dotClass += " self";
-    if (p.is_revealed || p.out_of_zone) dotClass += " revealed";
+    const showOutAlert = p.out_of_zone && p.role === "hider" && !p.caught && !p.is_shielded;
+    if (p.is_revealed || showOutAlert) dotClass += " revealed";
 
     let extraLabel = "";
     if (p.pos_mode === "ping" && (p.ping_at || p.ping_age !== null)) {
       const estNow = Date.now() / 1000 + state.serverOffset;
       const age = p.ping_at ? Math.max(0, Math.floor(estNow - p.ping_at)) : p.ping_age;
       extraLabel = ` (${age}s fa)`;
-    } else if (p.out_of_zone && p.role === "hider" && !p.caught) {
+    } else if (showOutAlert) {
       extraLabel = " ⚠️FUORI";
     } else if (p.is_revealed) {
       extraLabel = " 🎯";
     }
 
-    const customStyle = p.color && !p.caught && !p.is_revealed ? `style="background:${p.color};"` : "";
+    const customStyle = p.color && !p.caught && !p.is_revealed && !showOutAlert ? `style="background:${p.color};"` : "";
     const avatarClass = p.avatar ? " has-avatar" : "";
     const avatarHtml = p.avatar ? escapeHtml(p.avatar) : "";
     const icon = L.divIcon({
@@ -1365,8 +1410,21 @@ function renderDrawerContent(force = false) {
             .join("")}
         </div>
       </div>`;
+    const hist = gs.room.history;
+    const historyCard =
+      hist && hist.rounds_played > 0
+        ? `<div class="card">
+            <strong>🏆 Storico del Pomeriggio (${hist.rounds_played} round)</strong>
+            <div class="muted" style="margin:4px 0 6px;">🟢 Nascondini: ${hist.hider_wins} • 🔴 Cercatori: ${hist.seeker_wins}</div>
+            ${hist.wins_by_player
+              .slice(0, 5)
+              .map((w, i) => `<div style="font-size:0.84rem;">${i === 0 ? "👑" : "•"} <strong>${escapeHtml(w.name)}</strong>: ${w.wins} vittori${w.wins === 1 ? "a" : "e"}</div>`)
+              .join("")}
+          </div>`
+        : "";
     body.innerHTML =
       profileCard +
+      historyCard +
       gs.players
       .map((p) => {
         const badge = p.caught ? "💀 Catturato" : p.role === "seeker" ? "🔴 Cercatore" : "🟢 Nascondino";
@@ -1472,6 +1530,19 @@ function renderDrawerContent(force = false) {
           onchange="updateSetting('ping_interval_sec', this.value)" />
       </div>
 
+      ${
+        gs.self.is_host && (gs.room.phase === "hiding" || gs.room.phase === "playing")
+          ? `<div class="card card-row">
+              <div>
+                <strong>${gs.room.paused ? "▶️ Riprendi Partita" : "⏸️ Pausa Partita"}</strong>
+                <p class="muted">Congela timer, restringimento safe zone e ping finché riprendi.</p>
+              </div>
+              <button class="btn ${gs.room.paused ? "btn-accent" : "btn-primary"} btn-sm" onclick="togglePause()">
+                ${gs.room.paused ? "Riprendi" : "Pausa"}
+              </button>
+            </div>`
+          : ""
+      }
       ${
         gs.self.is_host
           ? `<div class="card card-row">
@@ -1718,6 +1789,15 @@ window.resetPlayerPoints = (targetId, targetName) => {
   showToast(`🔄 Punti di ${targetName} azzerati!`);
 };
 
+window.togglePause = () => {
+  sendWS({ action: "toggle_pause" });
+};
+
+const resumeInlineBtn = $("btn-resume-inline");
+if (resumeInlineBtn) {
+  resumeInlineBtn.addEventListener("click", () => sendWS({ action: "toggle_pause" }));
+}
+
 // Replay Trails on End Game
 const TRAIL_COLORS = ["#10b981", "#3b82f6", "#f59e0b", "#a855f7", "#ec4899", "#06b6d4", "#ef4444"];
 
@@ -1730,6 +1810,15 @@ function clearReplayTrails() {
 }
 
 const trailsBtn = $("btn-toggle-trails");
+const showEndBtn = $("btn-show-end-banner");
+if (showEndBtn) {
+  showEndBtn.addEventListener("click", () => {
+    clearReplayTrails();
+    showEndBtn.classList.add("hidden");
+    $("end-banner").classList.remove("hidden");
+    if (trailsBtn) trailsBtn.textContent = "🎬 Vedi Percorsi";
+  });
+}
 if (trailsBtn) {
   trailsBtn.addEventListener("click", () => {
     const gs = state.gameState;
@@ -1738,6 +1827,7 @@ if (trailsBtn) {
       clearReplayTrails();
       trailsBtn.textContent = "🎬 Vedi Percorsi";
       $("end-banner").classList.remove("hidden");
+      showEndBtn?.classList.add("hidden");
       return;
     }
     clearReplayTrails();
@@ -1753,8 +1843,9 @@ if (trailsBtn) {
       state.map.fitBounds(bounds, { padding: [50, 50] });
     }
     state.showingTrails = true;
-    // Minimize banner so player can inspect the full map replay
+    // Minimize banner so player can inspect the full map replay, with button to return
     $("end-banner").classList.add("hidden");
+    showEndBtn?.classList.remove("hidden");
     showToast("🎬 Percorsi di tutti disegnati sulla mappa!");
   });
 }
