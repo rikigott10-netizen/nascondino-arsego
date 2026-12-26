@@ -47,6 +47,23 @@ ABILITY_CONFIG = {
         "duration": 30,
         "cooldown": 50,
         "description": "Piazza un finto puntino vicino a te per confondere i cercatori per 30s.",
+        "role": "hider",
+    },
+    "turbo": {
+        "name": "Turbo Punti x2",
+        "cost": 50,
+        "duration": 60,
+        "cooldown": 90,
+        "description": "Ogni passo vale 2 punti invece di 1 per 60 secondi!",
+        "role": "hider",
+    },
+    "scan": {
+        "name": "Impulso Cercatore",
+        "cost": 0,
+        "duration": 0,
+        "cooldown": 60,
+        "description": "Gratis! Aggiorna subito la posizione di tutti i nascondini (tranne chi usa Oscura Posizione).",
+        "role": "seeker",
     },
 }
 
@@ -113,6 +130,9 @@ class Player:
     ghost_until: float = 0.0
     revealed_until: float = 0.0
     radar_until: float = 0.0
+    turbo_until: float = 0.0
+    sprint_milestone: int = 135
+    trail: List[List[float]] = field(default_factory=list)
     cooldowns: Dict[str, float] = field(default_factory=dict)
     completed_quests: List[str] = field(default_factory=list)
     safe_shrinks_survived: int = 0
@@ -136,6 +156,9 @@ class Player:
         self.ghost_until = 0.0
         self.revealed_until = 0.0
         self.radar_until = 0.0
+        self.turbo_until = 0.0
+        self.sprint_milestone = 135
+        self.trail = [[round(self.lat, 6), round(self.lng, 6)]] if (self.lat is not None and self.lng is not None) else []
         self.cooldowns = {}
         self.completed_quests = []
         self.safe_shrinks_survived = 0
@@ -303,6 +326,9 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
 
     abilities_view = []
     for key, cfg in ABILITY_CONFIG.items():
+        allowed_role = cfg.get("role")
+        if allowed_role and viewer.role != allowed_role:
+            continue
         cd_until = viewer.cooldowns.get(key, 0.0)
         abilities_view.append({
             "id": key,
@@ -358,6 +384,15 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
         board.sort(key=lambda x: x["score"], reverse=True)
         stats_view = board
 
+    # End-game replay trails
+    trails_view = None
+    if room.phase == "ended":
+        trails_view = [
+            {"id": p.id, "name": p.name, "role": p.role, "points": p.trail}
+            for p in room.players.values()
+            if len(p.trail) >= 2
+        ]
+
     return {
         "type": "state",
         "server_time": now,
@@ -380,6 +415,7 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             "decoys": decoys_view,
             "quick_messages": QUICK_MESSAGES if room.settings.enable_quick_chat else [],
             "stats": stats_view,
+            "trails": trails_view,
         },
         "self": {
             "id": viewer.id,
@@ -393,6 +429,7 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             "ghost_remaining": max(0, round(viewer.ghost_until - now)),
             "revealed_remaining": max(0, round(viewer.revealed_until - now)),
             "radar_remaining": max(0, round(viewer.radar_until - now)),
+            "turbo_remaining": max(0, round(viewer.turbo_until - now)),
         },
         "players": players_view,
         "quests": quests_view,
@@ -776,12 +813,28 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                         current_room.next_drop_at = now + 150
                         current_room.add_event(f"💰 {current_player.name} ha preso la Cassa Punti (+{reward} pt)!", "quest")
 
-                # Steps & points (1 step = 1 point) during hiding/playing
+                # Record trail breadcrumb during hiding/playing (max 120 points, >= 8m apart)
+                if current_room.phase in ("hiding", "playing") and len(current_player.trail) < 120:
+                    if not current_player.trail:
+                        current_player.trail.append([round(current_player.lat, 6), round(current_player.lng, 6)])
+                    else:
+                        last_pt = current_player.trail[-1]
+                        if haversine_m(last_pt[0], last_pt[1], current_player.lat, current_player.lng) >= 8.0:
+                            current_player.trail.append([round(current_player.lat, 6), round(current_player.lng, 6)])
+
+                # Steps & points (1 step = 1 point, or 2 points with Turbo x2!) during hiding/playing
                 if current_room.phase in ("hiding", "playing") and not current_player.caught and steps_delta > 0:
                     # Cap steps_delta per packet to prevent abuse
                     capped = min(steps_delta, 40)
                     current_player.steps += capped
-                    current_player.points += capped
+                    multiplier = 2 if current_player.turbo_until > now else 1
+                    current_player.points += capped * multiplier
+                    # Sprint Bonus: +25 pt every ~100m (135 steps) for hiders during playing
+                    if current_room.phase == "playing" and current_player.role == "hider":
+                        while current_player.steps >= current_player.sprint_milestone:
+                            current_player.sprint_milestone += 135
+                            current_player.points += 25
+                            current_room.add_event(f"🏃 Sprint Bonus! {current_player.name} ha percorso 100m (+25 pt)!", "quest")
                     evaluate_quests(current_room, current_player, now)
                     # Check flash quest completion
                     if (
@@ -811,6 +864,10 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     continue
                 if current_player.points < cfg["cost"]:
                     await send_json(ws, {"type": "error", "message": f"Servono {cfg['cost']} punti!"})
+                    continue
+                allowed_role = cfg.get("role")
+                if allowed_role and current_player.role != allowed_role:
+                    await send_json(ws, {"type": "error", "message": "Abilità riservata all'altro ruolo!"})
                     continue
 
                 if ability_id == "ghost":
@@ -857,6 +914,26 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     current_player.decoy_lng = d_lng
                     current_player.decoy_until = now + cfg["duration"]
                     current_room.add_event("🎭 Qualcuno ha piazzato un Falso Segnale!", "ability")
+
+                elif ability_id == "turbo":
+                    current_player.points -= cfg["cost"]
+                    current_player.turbo_until = now + cfg["duration"]
+                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                    current_player.abilities_used += 1
+                    await send_json(ws, {"type": "toast", "message": "⚡ Turbo Punti x2 attivo per 60s!"})
+
+                elif ability_id == "scan":
+                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                    current_player.abilities_used += 1
+                    updated = 0
+                    for p in current_room.players.values():
+                        if p.role == "hider" and not p.caught and p.lat is not None and p.ghost_until <= now:
+                            p.ping_lat = p.lat
+                            p.ping_lng = p.lng
+                            p.ping_at = now
+                            updated += 1
+                    current_room.add_event(f"🔎 {current_player.name} ha lanciato un Impulso Cercatore!", "warn")
+                    await send_json(ws, {"type": "toast", "message": f"🔎 Ping aggiornato per {updated} nascondini!"})
 
                 await broadcast_room(current_room)
 
