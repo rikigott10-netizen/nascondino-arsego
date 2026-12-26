@@ -6,6 +6,8 @@ const state = {
   roomCode: localStorage.getItem("na_room_code") || sessionStorage.getItem("na_room_code") || null,
   playerName: localStorage.getItem("na_player_name") || "",
   gameState: null,
+  serverOffset: 0,
+  lastTimerSig: "",
   activeTab: "map",
   renderedTab: null,
   renderedSettingsKey: null,
@@ -197,8 +199,14 @@ function connectWS(onOpenCallback) {
       sessionStorage.setItem("na_room_code", data.room_code);
       enterGameScreen();
     } else if (data.type === "state") {
+      if (typeof data.server_time === "number") {
+        const sample = data.server_time - Date.now() / 1000;
+        // Smooth offset after first sync to prevent clock jump
+        state.serverOffset = state.gameState ? state.serverOffset * 0.7 + sample * 0.3 : sample;
+      }
       state.gameState = data;
       renderGameState();
+      updateTimers();
     }
   };
 
@@ -311,6 +319,11 @@ function initMap() {
     doubleClickZoom: true,
     boxZoom: true,
     bounceAtZoomLimits: false,
+    rotate: true,
+    touchRotate: true,
+    shiftKeyRotate: true,
+    rotateControl: false,
+    bearing: 0,
   }).setView(ARSEGO_COORDS, 16);
 
   map.dragging.enable();
@@ -643,35 +656,46 @@ function renderGameState() {
   }
 }
 
-// 1-second local countdown tick for smooth timers
-setInterval(() => {
+// High-precision local countdown (200ms tick, zero drift/jump)
+function updateTimers() {
   const gs = state.gameState;
   if (!gs) return;
   const { room } = gs;
-  const now = Date.now() / 1000;
-  // Approximate server offset
-  const serverOffset = gs.server_time ? gs.server_time - now : 0;
-  const estNow = now + serverOffset;
+  const estNow = Date.now() / 1000 + state.serverOffset;
+
+  let phaseText = "";
+  let mainText = "";
+  let shrinkText = "";
 
   if (room.phase === "lobby") {
-    $("phase-label").textContent = "LOBBY";
-    $("main-timer").textContent = `${room.settings.match_duration_min}:00`;
-    $("shrink-timer").textContent = `${room.settings.shrink_interval_min}:00`;
+    phaseText = "LOBBY";
+    mainText = `${room.settings.match_duration_min}:00`;
+    shrinkText = `${room.settings.shrink_interval_min}:00`;
   } else if (room.phase === "hiding") {
-    $("phase-label").textContent = "NASCONDITI!";
-    const rem = room.settings.hide_time_sec - (estNow - room.phase_started_at);
-    $("main-timer").textContent = formatTimer(rem);
-    $("shrink-timer").textContent = "--:--";
+    phaseText = "NASCONDITI!";
+    const rem = Math.ceil(room.settings.hide_time_sec - (estNow - room.phase_started_at));
+    mainText = formatTimer(rem);
+    shrinkText = "--:--";
   } else if (room.phase === "playing") {
-    $("phase-label").textContent = "IN CORSO";
-    $("main-timer").textContent = formatTimer(room.match_ends_at - estNow);
-    $("shrink-timer").textContent = formatTimer(room.next_shrink_at - estNow);
+    phaseText = "IN CORSO";
+    mainText = formatTimer(Math.ceil(room.match_ends_at - estNow));
+    shrinkText = formatTimer(Math.ceil(room.next_shrink_at - estNow));
   } else {
-    $("phase-label").textContent = "FINITA";
-    $("main-timer").textContent = "00:00";
-    $("shrink-timer").textContent = "00:00";
+    phaseText = "FINITA";
+    mainText = "00:00";
+    shrinkText = "00:00";
   }
-}, 1000);
+
+  const sig = `${phaseText}|${mainText}|${shrinkText}`;
+  if (sig !== state.lastTimerSig) {
+    state.lastTimerSig = sig;
+    $("phase-label").textContent = phaseText;
+    $("main-timer").textContent = mainText;
+    $("shrink-timer").textContent = shrinkText;
+  }
+}
+
+setInterval(updateTimers, 200);
 
 function updateMapEntities(room, self, players) {
   if (!state.map) return;
@@ -801,6 +825,16 @@ $("btn-copy-code").addEventListener("click", async () => {
   navigator.clipboard?.writeText(inviteUrl).catch(() => {});
   showToast(`Link d'invito copiato! (${code})`);
 });
+
+const resetNorthBtn = $("btn-reset-north");
+if (resetNorthBtn) {
+  resetNorthBtn.addEventListener("click", () => {
+    if (state.map && typeof state.map.setBearing === "function") {
+      state.map.setBearing(0);
+      showToast("🧭 Mappa riportata a Nord!");
+    }
+  });
+}
 
 const soundBtn = $("btn-toggle-sound");
 if (soundBtn) {
