@@ -22,28 +22,28 @@ ARSEGO_LNG = 11.8781
 ABILITY_CONFIG = {
     "ghost": {
         "name": "Oscura Posizione",
-        "cost": 80,
+        "cost": 140,
         "duration": 45,
         "cooldown": 60,
         "description": "Non aggiorna la tua posizione ai cercatori per 45s.",
     },
     "reveal": {
         "name": "Rivela Bersaglio",
-        "cost": 120,
+        "cost": 200,
         "duration": 20,
         "cooldown": 45,
         "description": "Mostra la posizione esatta di un altro giocatore ai cercatori per 20s.",
     },
     "radar": {
         "name": "Impulso Radar",
-        "cost": 60,
+        "cost": 100,
         "duration": 15,
         "cooldown": 35,
         "description": "Mostra distanza e direzione esatta di tutti i cercatori per 15s.",
     },
     "decoy": {
         "name": "Falso Segnale",
-        "cost": 90,
+        "cost": 150,
         "duration": 30,
         "cooldown": 50,
         "description": "Piazza un finto puntino vicino a te per confondere i cercatori per 30s.",
@@ -51,10 +51,26 @@ ABILITY_CONFIG = {
     },
     "turbo": {
         "name": "Turbo Punti x2",
-        "cost": 50,
+        "cost": 80,
         "duration": 60,
         "cooldown": 90,
         "description": "Ogni passo vale 2 punti invece di 1 per 60 secondi!",
+        "role": "hider",
+    },
+    "zone_shield": {
+        "name": "Scudo Zona",
+        "cost": 120,
+        "duration": 30,
+        "cooldown": 75,
+        "description": "Per 30s i cercatori NON vedono la tua posizione esatta anche se sei fuori dalla safe zone!",
+        "role": "hider",
+    },
+    "fog": {
+        "name": "Nebbia di Guerra",
+        "cost": 180,
+        "duration": 15,
+        "cooldown": 90,
+        "description": "Oscura la mappa di TUTTI i cercatori con la nebbia per 15s (nasconde tutti i ping)!",
         "role": "hider",
     },
     "scan": {
@@ -67,13 +83,16 @@ ABILITY_CONFIG = {
     },
     "siren": {
         "name": "Sirena Trappola",
-        "cost": 60,
+        "cost": 110,
         "duration": 4,
         "cooldown": 50,
-        "description": "Fa suonare un allarme fortissimo per 4s sul telefono di un altro giocatore a tua scelta!",
+        "description": "Scegli un giocatore: sul suo telefono suona un allarme fortissimo per 4s!",
         "role": "hider",
     },
 }
+
+ALLOWED_AVATARS = {"", "🦊", "👻", "🥷", "🔥", "🦁", "🐸", "🐼", "⚡", "👑"}
+ALLOWED_COLORS = {"", "#10b981", "#3b82f6", "#f59e0b", "#a855f7", "#ec4899", "#06b6d4", "#ef4444"}
 
 QUICK_MESSAGES = [
     "🟢 Sono al sicuro!",
@@ -139,6 +158,9 @@ class Player:
     revealed_until: float = 0.0
     radar_until: float = 0.0
     turbo_until: float = 0.0
+    zone_shield_until: float = 0.0
+    avatar: str = ""
+    color: str = ""
     sprint_milestone: int = 135
     trail: List[List[float]] = field(default_factory=list)
     cooldowns: Dict[str, float] = field(default_factory=dict)
@@ -165,6 +187,7 @@ class Player:
         self.revealed_until = 0.0
         self.radar_until = 0.0
         self.turbo_until = 0.0
+        self.zone_shield_until = 0.0
         self.sprint_milestone = 135
         self.trail = [[round(self.lat, 6), round(self.lng, 6)]] if (self.lat is not None and self.lng is not None) else []
         self.cooldowns = {}
@@ -222,6 +245,7 @@ class Room:
     next_drop_at: float = 0.0
     flash_quest: Optional[dict] = None   # {"title": str, "desc": str, "target": int, "reward": int, "ends_at": float, "winners": []}
     next_flash_at: float = 0.0
+    fog_until: float = 0.0
 
     def add_event(self, text: str, kind: str = "info"):
         self.events.append({
@@ -256,6 +280,8 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
         is_self = p.id == viewer.id
         is_ghost = p.ghost_until > now
         is_revealed = p.revealed_until > now
+        is_shielded = p.zone_shield_until > now
+        fog_active = room.fog_until > now
 
         if room.phase in ("lobby", "ended") or is_self:
             show_exact = True
@@ -269,12 +295,16 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
         elif viewer.role == "seeker":
             if p.role == "seeker" or p.caught:
                 show_exact = True
+            elif fog_active:
+                # Fog of War hides all hiders from seekers (even ping/out-of-zone)!
+                show_exact = False
+                show_ping = False
             else:
                 # Hider visibility for Seekers:
-                # 1. If outside safe zone -> ALWAYS exact live position on every movement!
+                # 1. If outside safe zone (AND no Scudo Zona!) -> exact live position on every movement!
                 # 2. If revealed by ability -> ALWAYS exact live position!
                 # 3. Otherwise -> periodic ping position (unless ghosted, then frozen at old ping)
-                if p.out_of_zone or is_revealed:
+                if (p.out_of_zone and not is_shielded) or is_revealed:
                     show_exact = True
                 elif p.ping_lat is not None and p.ping_lng is not None:
                     show_ping = True
@@ -308,6 +338,9 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             "ghost_remaining": max(0, round(p.ghost_until - now)),
             "is_revealed": is_revealed,
             "revealed_remaining": max(0, round(p.revealed_until - now)),
+            "is_shielded": is_shielded,
+            "avatar": p.avatar,
+            "color": p.color,
             "steps": p.steps if is_self else None,
             "points": p.points if is_self else None,
         })
@@ -344,12 +377,12 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             "cooldown_remaining": max(0, round(cd_until - now)),
         })
 
-    # Active decoy markers visible to seekers (as fake hider pings)
+    # Active decoy markers visible to seekers (as fake hider pings; hidden under fog)
     decoys_view = []
     if room.phase == "playing":
         for p in room.players.values():
             if p.decoy_until > now and p.decoy_lat is not None and p.decoy_lng is not None:
-                if viewer.role == "seeker" or p.id == viewer.id:
+                if (viewer.role == "seeker" and room.fog_until <= now) or p.id == viewer.id:
                     decoys_view.append({
                         "id": f"decoy-{p.id}",
                         "name": p.name,
@@ -424,6 +457,7 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             "quick_messages": QUICK_MESSAGES if room.settings.enable_quick_chat else [],
             "stats": stats_view,
             "trails": trails_view,
+            "fog_remaining": max(0, round(room.fog_until - now)) if room.phase == "playing" else 0,
         },
         "self": {
             "id": viewer.id,
@@ -434,10 +468,13 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             "steps": viewer.steps,
             "points": viewer.points,
             "out_of_zone": viewer.out_of_zone,
+            "avatar": viewer.avatar,
+            "color": viewer.color,
             "ghost_remaining": max(0, round(viewer.ghost_until - now)),
             "revealed_remaining": max(0, round(viewer.revealed_until - now)),
             "radar_remaining": max(0, round(viewer.radar_until - now)),
             "turbo_remaining": max(0, round(viewer.turbo_until - now)),
+            "zone_shield_remaining": max(0, round(viewer.zone_shield_until - now)),
         },
         "players": players_view,
         "quests": quests_view,
@@ -702,6 +739,15 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                         setattr(s, bool_key, bool(data[bool_key]))
                 await broadcast_room(current_room)
 
+            elif action == "set_profile" and current_room and current_player:
+                av = str(data.get("avatar") if "avatar" in data else current_player.avatar)
+                col = str(data.get("color") if "color" in data else current_player.color)
+                if av in ALLOWED_AVATARS:
+                    current_player.avatar = av
+                if col in ALLOWED_COLORS:
+                    current_player.color = col
+                await broadcast_room(current_room)
+
             elif action == "set_role" and current_room and current_player:
                 if current_room.phase != "lobby":
                     continue
@@ -745,6 +791,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 current_room.end_reason = ""
                 current_room.drop = None
                 current_room.flash_quest = None
+                current_room.fog_until = 0.0
                 for p in current_room.players.values():
                     p.reset_for_match()
                 current_room.add_event(
@@ -929,6 +976,20 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     current_player.cooldowns[ability_id] = now + cfg["cooldown"]
                     current_player.abilities_used += 1
                     await send_json(ws, {"type": "toast", "message": "⚡ Turbo Punti x2 attivo per 60s!"})
+
+                elif ability_id == "zone_shield":
+                    current_player.points -= cfg["cost"]
+                    current_player.zone_shield_until = now + cfg["duration"]
+                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                    current_player.abilities_used += 1
+                    await send_json(ws, {"type": "toast", "message": "🛡️ Scudo Zona attivo per 30s!"})
+
+                elif ability_id == "fog":
+                    current_player.points -= cfg["cost"]
+                    current_room.fog_until = max(current_room.fog_until, now + cfg["duration"])
+                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                    current_player.abilities_used += 1
+                    current_room.add_event(f"🌫️ NEBBIA DI GUERRA! La mappa dei cercatori è oscurata per {cfg['duration']}s!", "ability")
 
                 elif ability_id == "scan":
                     current_player.cooldowns[ability_id] = now + cfg["cooldown"]
