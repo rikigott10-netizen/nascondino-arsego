@@ -832,7 +832,7 @@ function renderGameState() {
           <div class="card card-row" style="padding:8px 10px;margin-bottom:6px;">
             <div>
               <strong>${idx === 0 ? "🥇" : idx === 1 ? "🥈" : idx === 2 ? "🥉" : `#${idx + 1}`} ${escapeHtml(st.name)}</strong>
-              <div class="muted">${st.steps} passi • ${st.abilities_used} abilità • ${st.catches} catture</div>
+              <div class="muted">${st.steps}m • ${st.abilities_used} abilità • ${st.catches} catture</div>
             </div>
             <strong>${st.score} pt</strong>
           </div>`
@@ -921,6 +921,22 @@ function updateTimers() {
     $("main-timer").textContent = mainText;
     $("shrink-timer").textContent = shrinkText;
   }
+
+  // Smooth 1-by-1 second tick on every pinged marker label (e.g. "Riccardo (12s fa -> 13s fa -> 14s fa)")
+  if (gs.players) {
+    for (const p of gs.players) {
+      if (p.pos_mode === "ping" && p.ping_at) {
+        const marker = state.playerMarkers[p.id];
+        const el = marker ? marker.getElement() : null;
+        const lbl = el ? el.querySelector(".marker-label") : null;
+        if (lbl) {
+          const age = Math.max(0, Math.floor(estNow - p.ping_at));
+          const nextText = `${p.name} (${age}s fa)`;
+          if (lbl.textContent !== nextText) lbl.textContent = nextText;
+        }
+      }
+    }
+  }
 }
 
 setInterval(updateTimers, 200);
@@ -954,8 +970,10 @@ function updateMapEntities(room, self, players) {
     if (p.is_revealed || p.out_of_zone) dotClass += " revealed";
 
     let extraLabel = "";
-    if (p.pos_mode === "ping" && p.ping_age !== null) {
-      extraLabel = ` (${p.ping_age}s fa)`;
+    if (p.pos_mode === "ping" && (p.ping_at || p.ping_age !== null)) {
+      const estNow = Date.now() / 1000 + state.serverOffset;
+      const age = p.ping_at ? Math.max(0, Math.floor(estNow - p.ping_at)) : p.ping_age;
+      extraLabel = ` (${age}s fa)`;
     } else if (p.out_of_zone && p.role === "hider" && !p.caught) {
       extraLabel = " ⚠️FUORI";
     } else if (p.is_revealed) {
@@ -1240,7 +1258,7 @@ function renderDrawerContent(force = false) {
         </div>`;
     }
 
-    html += `<h4 style="margin-top:6px;">Quest (1 passo = 1 punto)</h4>`;
+    html += `<h4 style="margin-top:6px;">Quest (+5 pt ogni 10s nascosto • +1 pt ogni 50m • Casse +100 pt)</h4>`;
     for (const q of gs.quests) {
       const pct = Math.min(100, Math.round((q.progress / q.target) * 100));
       html += `
