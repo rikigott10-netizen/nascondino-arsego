@@ -1,0 +1,707 @@
+import asyncio
+import json
+import math
+import os
+import random
+import string
+import time
+import uuid
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Dict, List, Optional, Set
+
+from aiohttp import web, WSMsgType
+
+BASE_DIR = Path(__file__).parent
+STATIC_DIR = BASE_DIR / "static"
+
+# Arsego (San Giorgio delle Pertiche, PD) default coordinates
+ARSEGO_LAT = 45.5401
+ARSEGO_LNG = 11.8781
+
+ABILITY_CONFIG = {
+    "ghost": {
+        "name": "Oscura Posizione",
+        "cost": 80,
+        "duration": 45,
+        "cooldown": 60,
+        "description": "Non aggiorna la tua posizione ai cercatori per 45s.",
+    },
+    "reveal": {
+        "name": "Rivela Bersaglio",
+        "cost": 120,
+        "duration": 20,
+        "cooldown": 45,
+        "description": "Mostra la posizione esatta di un altro giocatore ai cercatori per 20s.",
+    },
+    "radar": {
+        "name": "Impulso Radar",
+        "cost": 60,
+        "duration": 15,
+        "cooldown": 35,
+        "description": "Mostra distanza e direzione esatta di tutti i cercatori per 15s.",
+    },
+}
+
+QUEST_DEFINITIONS = [
+    {"id": "steps_50", "title": "Primi Passi", "desc": "Fai 50 passi in partita", "target": 50, "reward": 30, "type": "steps"},
+    {"id": "steps_250", "title": "Maratoneta di Arsego", "desc": "Fai 250 passi in partita", "target": 250, "reward": 100, "type": "steps"},
+    {"id": "survive_180", "title": "Cuore Impavido", "desc": "Sopravvivi 3 minuti in partita", "target": 180, "reward": 75, "type": "survive_sec"},
+    {"id": "safe_shrinks_2", "title": "Nella Safe", "desc": "Supera 2 restringimenti dentro la safe zone", "target": 2, "reward": 80, "type": "safe_shrinks"},
+]
+
+
+def haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Return distance in meters between two WGS84 coordinates."""
+    r = 6371000.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lng2 - lng1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def gen_room_code(existing: Set[str]) -> str:
+    chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    for _ in range(100):
+        code = "".join(random.choices(chars, k=6))
+        if code not in existing:
+            return code
+    return "".join(random.choices(chars, k=8))
+
+
+@dataclass
+class Player:
+    id: str
+    name: str
+    role: str = "hider"  # "hider" | "seeker"
+    is_host: bool = False
+    connected: bool = True
+    caught: bool = False
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    accuracy: Optional[float] = None
+    last_pos_at: float = 0.0
+    # Last position visible to seekers during periodic ping
+    ping_lat: Optional[float] = None
+    ping_lng: Optional[float] = None
+    ping_at: float = 0.0
+    out_of_zone: bool = False
+    steps: int = 0
+    points: int = 0
+    ghost_until: float = 0.0
+    revealed_until: float = 0.0
+    radar_until: float = 0.0
+    cooldowns: Dict[str, float] = field(default_factory=dict)
+    completed_quests: List[str] = field(default_factory=list)
+    safe_shrinks_survived: int = 0
+    ws: Optional[web.WebSocketResponse] = field(default=None, repr=False)
+
+    def reset_for_match(self):
+        self.caught = False
+        self.ping_lat = self.lat
+        self.ping_lng = self.lng
+        self.ping_at = time.time() if self.lat is not None else 0.0
+        self.out_of_zone = False
+        self.steps = 0
+        self.points = 0
+        self.ghost_until = 0.0
+        self.revealed_until = 0.0
+        self.radar_until = 0.0
+        self.cooldowns = {}
+        self.completed_quests = []
+        self.safe_shrinks_survived = 0
+
+
+@dataclass
+class RoomSettings:
+    center_lat: float = ARSEGO_LAT
+    center_lng: float = ARSEGO_LNG
+    initial_radius: int = 350  # meters
+    min_radius: int = 40       # meters
+    match_duration_min: int = 20
+    hide_time_sec: int = 60
+    shrink_interval_min: int = 3
+    shrink_pct: int = 25       # % reduction per shrink
+    ping_interval_sec: int = 20
+
+
+@dataclass
+class Room:
+    code: str
+    host_id: str
+    settings: RoomSettings = field(default_factory=RoomSettings)
+    players: Dict[str, Player] = field(default_factory=dict)
+    phase: str = "lobby"  # "lobby" | "hiding" | "playing" | "ended"
+    phase_started_at: float = 0.0
+    match_started_at: float = 0.0
+    match_ends_at: float = 0.0
+    current_radius: float = 350.0
+    next_shrink_at: float = 0.0
+    shrink_count: int = 0
+    shrink_warned: bool = False
+    last_ping_at: float = 0.0
+    winner: Optional[str] = None  # "hiders" | "seekers"
+    end_reason: str = ""
+    events: List[dict] = field(default_factory=list)
+
+    def add_event(self, text: str, kind: str = "info"):
+        self.events.append({
+            "id": str(uuid.uuid4())[:8],
+            "ts": time.time(),
+            "text": text,
+            "kind": kind,
+        })
+        if len(self.events) > 40:
+            self.events = self.events[-40:]
+
+
+ROOMS: Dict[str, Room] = {}
+
+
+async def send_json(ws: Optional[web.WebSocketResponse], payload: dict):
+    if ws is None or ws.closed:
+        return
+    try:
+        await ws.send_str(json.dumps(payload))
+    except Exception:
+        pass
+
+
+def build_state_for_player(room: Room, viewer: Player) -> dict:
+    now = time.time()
+    players_view = []
+
+    for p in room.players.values():
+        show_exact = False
+        show_ping = False
+        is_self = p.id == viewer.id
+        is_ghost = p.ghost_until > now
+        is_revealed = p.revealed_until > now
+
+        if room.phase in ("lobby", "ended") or is_self:
+            show_exact = True
+        elif viewer.role == "hider":
+            # Hiders see fellow hiders live; see seekers live if radar active or in hiding/playing
+            if p.role == "hider":
+                show_exact = True
+            else:
+                # Seekers are visible to hiders (with higher clarity on radar)
+                show_exact = True
+        elif viewer.role == "seeker":
+            if p.role == "seeker" or p.caught:
+                show_exact = True
+            else:
+                # Hider visibility for Seekers:
+                # 1. If outside safe zone -> ALWAYS exact live position on every movement!
+                # 2. If revealed by ability -> ALWAYS exact live position!
+                # 3. Otherwise -> periodic ping position (unless ghosted, then frozen at old ping)
+                if p.out_of_zone or is_revealed:
+                    show_exact = True
+                elif p.ping_lat is not None and p.ping_lng is not None:
+                    show_ping = True
+
+        lat = None
+        lng = None
+        pos_mode = "hidden"
+        if show_exact and p.lat is not None:
+            lat = p.lat
+            lng = p.lng
+            pos_mode = "live"
+        elif show_ping and p.ping_lat is not None:
+            lat = p.ping_lat
+            lng = p.ping_lng
+            pos_mode = "ping"
+
+        players_view.append({
+            "id": p.id,
+            "name": p.name,
+            "role": p.role,
+            "is_host": p.is_host,
+            "connected": p.connected,
+            "caught": p.caught,
+            "lat": lat,
+            "lng": lng,
+            "accuracy": p.accuracy if (is_self or show_exact) else None,
+            "pos_mode": pos_mode,
+            "ping_age": round(now - p.ping_at) if p.ping_at else None,
+            "out_of_zone": p.out_of_zone,
+            "is_ghost": is_ghost,
+            "ghost_remaining": max(0, round(p.ghost_until - now)),
+            "is_revealed": is_revealed,
+            "revealed_remaining": max(0, round(p.revealed_until - now)),
+            "steps": p.steps if is_self else None,
+            "points": p.points if is_self else None,
+        })
+
+    # Viewer quests progress
+    survive_sec = 0
+    if room.phase == "playing" and not viewer.caught:
+        survive_sec = int(now - room.match_started_at)
+
+    quests_view = []
+    for q in QUEST_DEFINITIONS:
+        progress = 0
+        if q["type"] == "steps":
+            progress = viewer.steps
+        elif q["type"] == "survive_sec":
+            progress = survive_sec
+        elif q["type"] == "safe_shrinks":
+            progress = viewer.safe_shrinks_survived
+        quests_view.append({
+            **q,
+            "progress": min(progress, q["target"]),
+            "completed": q["id"] in viewer.completed_quests,
+        })
+
+    abilities_view = []
+    for key, cfg in ABILITY_CONFIG.items():
+        cd_until = viewer.cooldowns.get(key, 0.0)
+        abilities_view.append({
+            "id": key,
+            **cfg,
+            "cooldown_remaining": max(0, round(cd_until - now)),
+        })
+
+    return {
+        "type": "state",
+        "server_time": now,
+        "room": {
+            "code": room.code,
+            "host_id": room.host_id,
+            "phase": room.phase,
+            "phase_started_at": room.phase_started_at,
+            "match_started_at": room.match_started_at,
+            "match_ends_at": room.match_ends_at,
+            "current_radius": round(room.current_radius, 1),
+            "next_shrink_at": room.next_shrink_at,
+            "shrink_count": room.shrink_count,
+            "winner": room.winner,
+            "end_reason": room.end_reason,
+            "settings": asdict(room.settings),
+            "events": room.events[-15:],
+        },
+        "self": {
+            "id": viewer.id,
+            "name": viewer.name,
+            "role": viewer.role,
+            "is_host": viewer.is_host,
+            "caught": viewer.caught,
+            "steps": viewer.steps,
+            "points": viewer.points,
+            "out_of_zone": viewer.out_of_zone,
+            "ghost_remaining": max(0, round(viewer.ghost_until - now)),
+            "revealed_remaining": max(0, round(viewer.revealed_until - now)),
+            "radar_remaining": max(0, round(viewer.radar_until - now)),
+        },
+        "players": players_view,
+        "quests": quests_view,
+        "abilities": abilities_view,
+    }
+
+
+async def broadcast_room(room: Room):
+    tasks = []
+    for p in list(room.players.values()):
+        if p.ws is not None and not p.ws.closed:
+            tasks.append(send_json(p.ws, build_state_for_player(room, p)))
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def evaluate_quests(room: Room, player: Player, now: float):
+    if room.phase != "playing" or player.caught:
+        return
+    survive_sec = int(now - room.match_started_at)
+    for q in QUEST_DEFINITIONS:
+        if q["id"] in player.completed_quests:
+            continue
+        val = 0
+        if q["type"] == "steps":
+            val = player.steps
+        elif q["type"] == "survive_sec":
+            val = survive_sec
+        elif q["type"] == "safe_shrinks":
+            val = player.safe_shrinks_survived
+        if val >= q["target"]:
+            player.completed_quests.append(q["id"])
+            player.points += q["reward"]
+            room.add_event(f"🏆 {player.name} ha completato '{q['title']}' (+{q['reward']} pt)!", "quest")
+
+
+def check_victory(room: Room):
+    if room.phase not in ("hiding", "playing"):
+        return
+    hiders = [p for p in room.players.values() if p.role == "hider"]
+    alive_hiders = [p for p in hiders if not p.caught]
+    if hiders and not alive_hiders:
+        room.phase = "ended"
+        room.winner = "seekers"
+        room.end_reason = "Tutti i nascondini sono stati catturati!"
+        room.add_event("🚨 Tutti i nascondini catturati! Vincono i Cercatori!", "win")
+
+
+async def game_loop():
+    while True:
+        await asyncio.sleep(1.0)
+        now = time.time()
+        for room in list(ROOMS.values()):
+            changed = False
+
+            if room.phase == "hiding":
+                elapsed = now - room.phase_started_at
+                if elapsed >= room.settings.hide_time_sec:
+                    room.phase = "playing"
+                    room.match_started_at = now
+                    room.match_ends_at = now + room.settings.match_duration_min * 60
+                    room.next_shrink_at = now + room.settings.shrink_interval_min * 60
+                    room.last_ping_at = now
+                    room.shrink_warned = False
+                    # Initial ping for all hiders
+                    for p in room.players.values():
+                        if p.lat is not None and p.lng is not None:
+                            p.ping_lat = p.lat
+                            p.ping_lng = p.lng
+                            p.ping_at = now
+                    room.add_event("🔥 Tempo scaduto! I Cercatori sono partiti!", "alert")
+                    changed = True
+
+            elif room.phase == "playing":
+                # Check match timer
+                if now >= room.match_ends_at:
+                    room.phase = "ended"
+                    room.winner = "hiders"
+                    room.end_reason = "Tempo scaduto! I nascondini hanno resistito."
+                    room.add_event("🎉 Tempo scaduto! Vincono i Nascondini!", "win")
+                    changed = True
+                else:
+                    # Check shrink warning (30s before)
+                    if not room.shrink_warned and (room.next_shrink_at - now) <= 30 and room.current_radius > room.settings.min_radius:
+                        room.shrink_warned = True
+                        room.add_event("⚠️ La safe zone si restringe tra 30 secondi!", "warn")
+                        changed = True
+
+                    # Check zone shrink
+                    if now >= room.next_shrink_at:
+                        if room.current_radius > room.settings.min_radius:
+                            factor = 1.0 - (room.settings.shrink_pct / 100.0)
+                            new_r = max(room.settings.min_radius, room.current_radius * factor)
+                            room.current_radius = round(new_r, 1)
+                            room.shrink_count += 1
+                            room.add_event(f"🌀 Safe zone ristretta a {int(room.current_radius)}m!", "warn")
+                            # Reward hiders inside safe zone
+                            for p in room.players.values():
+                                if p.role == "hider" and not p.caught and not p.out_of_zone:
+                                    p.safe_shrinks_survived += 1
+                                    evaluate_quests(room, p, now)
+                        room.next_shrink_at = now + room.settings.shrink_interval_min * 60
+                        room.shrink_warned = False
+                        changed = True
+
+                    # Periodic ping for hiders (respecting ghost ability)
+                    if (now - room.last_ping_at) >= room.settings.ping_interval_sec:
+                        room.last_ping_at = now
+                        for p in room.players.values():
+                            if p.role == "hider" and not p.caught and p.lat is not None:
+                                if p.ghost_until <= now:
+                                    p.ping_lat = p.lat
+                                    p.ping_lng = p.lng
+                                    p.ping_at = now
+                        changed = True
+
+                    # Evaluate time-based quests
+                    for p in room.players.values():
+                        evaluate_quests(room, p, now)
+
+            if changed:
+                await broadcast_room(room)
+
+
+async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+    ws = web.WebSocketResponse(heartbeat=20.0)
+    await ws.prepare(request)
+
+    current_room: Optional[Room] = None
+    current_player: Optional[Player] = None
+
+    try:
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            try:
+                data = json.loads(msg.data)
+            except json.JSONDecodeError:
+                continue
+
+            action = data.get("action")
+
+            if action == "create_room":
+                name = (data.get("name") or "Giocatore").strip()[:20] or "Giocatore"
+                player_id = data.get("player_id") or str(uuid.uuid4())
+                code = gen_room_code(set(ROOMS.keys()))
+                room = Room(code=code, host_id=player_id)
+                player = Player(id=player_id, name=name, role="hider", is_host=True, ws=ws)
+                room.players[player_id] = player
+                room.add_event(f"🏠 Stanza {code} creata da {name}.", "info")
+                ROOMS[code] = room
+                current_room = room
+                current_player = player
+                await send_json(ws, {"type": "joined", "room_code": code, "player_id": player_id})
+                await broadcast_room(room)
+
+            elif action == "join_room":
+                code = (data.get("code") or "").strip().upper()
+                name = (data.get("name") or "Giocatore").strip()[:20] or "Giocatore"
+                player_id = data.get("player_id") or str(uuid.uuid4())
+
+                room = ROOMS.get(code)
+                if not room:
+                    await send_json(ws, {"type": "error", "message": f"Stanza '{code}' non trovata."})
+                    continue
+
+                if player_id in room.players:
+                    player = room.players[player_id]
+                    player.name = name
+                    player.connected = True
+                    player.ws = ws
+                    room.add_event(f"🔄 {name} si è riconnesso.", "info")
+                else:
+                    if room.phase not in ("lobby", "ended"):
+                        # Allow late join as caught/spectator or hider? Let's allow joining as hider if hiding, else seeker/spectator
+                        role = "seeker" if room.phase == "playing" else "hider"
+                    else:
+                        role = "hider"
+                    player = Player(id=player_id, name=name, role=role, is_host=False, ws=ws)
+                    room.players[player_id] = player
+                    room.add_event(f"👋 {name} è entrato nella partita.", "info")
+
+                current_room = room
+                current_player = player
+                await send_json(ws, {"type": "joined", "room_code": code, "player_id": player_id})
+                await broadcast_room(room)
+
+            elif action == "update_settings" and current_room and current_player:
+                if not current_player.is_host or current_room.phase != "lobby":
+                    continue
+                s = current_room.settings
+                if "center_lat" in data and "center_lng" in data:
+                    s.center_lat = float(data["center_lat"])
+                    s.center_lng = float(data["center_lng"])
+                if "initial_radius" in data:
+                    s.initial_radius = max(50, min(3000, int(data["initial_radius"])))
+                    current_room.current_radius = float(s.initial_radius)
+                if "min_radius" in data:
+                    s.min_radius = max(15, min(500, int(data["min_radius"])))
+                if "match_duration_min" in data:
+                    s.match_duration_min = max(3, min(120, int(data["match_duration_min"])))
+                if "hide_time_sec" in data:
+                    s.hide_time_sec = max(10, min(300, int(data["hide_time_sec"])))
+                if "shrink_interval_min" in data:
+                    s.shrink_interval_min = max(1, min(20, int(data["shrink_interval_min"])))
+                if "shrink_pct" in data:
+                    s.shrink_pct = max(10, min(50, int(data["shrink_pct"])))
+                if "ping_interval_sec" in data:
+                    s.ping_interval_sec = max(5, min(60, int(data["ping_interval_sec"])))
+                await broadcast_room(current_room)
+
+            elif action == "set_role" and current_room and current_player:
+                if current_room.phase != "lobby":
+                    continue
+                target_id = data.get("target_id") or current_player.id
+                role = data.get("role")
+                if role not in ("hider", "seeker"):
+                    continue
+                if target_id == current_player.id or current_player.is_host:
+                    target = current_room.players.get(target_id)
+                    if target:
+                        target.role = role
+                        await broadcast_room(current_room)
+
+            elif action == "randomize_roles" and current_room and current_player:
+                if not current_player.is_host or current_room.phase != "lobby":
+                    continue
+                plist = list(current_room.players.values())
+                if len(plist) >= 2:
+                    chosen = random.choice(plist)
+                    for p in plist:
+                        p.role = "seeker" if p.id == chosen.id else "hider"
+                    current_room.add_event(f"🎲 Ruoli sorteggiati! {chosen.name} è il Cercatore.", "info")
+                    await broadcast_room(current_room)
+
+            elif action == "start_game" and current_room and current_player:
+                if not current_player.is_host or current_room.phase not in ("lobby", "ended"):
+                    continue
+                seekers = [p for p in current_room.players.values() if p.role == "seeker"]
+                hiders = [p for p in current_room.players.values() if p.role == "hider"]
+                if not seekers or not hiders:
+                    await send_json(ws, {"type": "error", "message": "Servono almeno 1 Cercatore e 1 Nascondino per iniziare!"})
+                    continue
+
+                now = time.time()
+                current_room.phase = "hiding"
+                current_room.phase_started_at = now
+                current_room.current_radius = float(current_room.settings.initial_radius)
+                current_room.shrink_count = 0
+                current_room.shrink_warned = False
+                current_room.winner = None
+                current_room.end_reason = ""
+                for p in current_room.players.values():
+                    p.reset_for_match()
+                current_room.add_event(
+                    f"🏃 Partita iniziata! {current_room.settings.hide_time_sec}s per nascondersi!",
+                    "alert",
+                )
+                await broadcast_room(current_room)
+
+            elif action == "reset_lobby" and current_room and current_player:
+                if not current_player.is_host:
+                    continue
+                current_room.phase = "lobby"
+                current_room.current_radius = float(current_room.settings.initial_radius)
+                current_room.winner = None
+                current_room.end_reason = ""
+                for p in current_room.players.values():
+                    p.reset_for_match()
+                current_room.add_event("🔄 Tornati in lobby.", "info")
+                await broadcast_room(current_room)
+
+            elif action == "update_location" and current_room and current_player:
+                lat = data.get("lat")
+                lng = data.get("lng")
+                accuracy = data.get("accuracy")
+                steps_delta = int(data.get("steps_delta") or 0)
+                if lat is None or lng is None:
+                    continue
+
+                now = time.time()
+                current_player.lat = float(lat)
+                current_player.lng = float(lng)
+                current_player.accuracy = float(accuracy) if accuracy is not None else None
+                current_player.last_pos_at = now
+
+                # Check safe zone
+                dist = haversine_m(
+                    current_player.lat,
+                    current_player.lng,
+                    current_room.settings.center_lat,
+                    current_room.settings.center_lng,
+                )
+                was_out = current_player.out_of_zone
+                is_out = dist > current_room.current_radius
+                current_player.out_of_zone = is_out
+
+                if current_room.phase == "playing" and current_player.role == "hider" and not current_player.caught:
+                    if not was_out and is_out:
+                        current_room.add_event(
+                            f"🚨 {current_player.name} è FUORI DALLA SAFE ZONE! Posizione visibile!",
+                            "danger",
+                        )
+                    elif was_out and not is_out:
+                        current_room.add_event(f"✅ {current_player.name} è rientrato nella safe zone.", "info")
+
+                # Steps & points (1 step = 1 point) during hiding/playing
+                if current_room.phase in ("hiding", "playing") and not current_player.caught and steps_delta > 0:
+                    # Cap steps_delta per packet to prevent abuse
+                    capped = min(steps_delta, 40)
+                    current_player.steps += capped
+                    current_player.points += capped
+                    evaluate_quests(current_room, current_player, now)
+
+                await broadcast_room(current_room)
+
+            elif action == "use_ability" and current_room and current_player:
+                if current_room.phase != "playing" or current_player.caught:
+                    continue
+                ability_id = data.get("ability_id")
+                cfg = ABILITY_CONFIG.get(ability_id)
+                if not cfg:
+                    continue
+                now = time.time()
+                if current_player.cooldowns.get(ability_id, 0.0) > now:
+                    await send_json(ws, {"type": "error", "message": "Abilità ancora in ricarica!"})
+                    continue
+                if current_player.points < cfg["cost"]:
+                    await send_json(ws, {"type": "error", "message": f"Servono {cfg['cost']} punti!"})
+                    continue
+
+                if ability_id == "ghost":
+                    current_player.points -= cfg["cost"]
+                    current_player.ghost_until = now + cfg["duration"]
+                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                    current_room.add_event(f"👻 Qualcuno ha attivato Oscura Posizione!", "ability")
+
+                elif ability_id == "reveal":
+                    target_id = data.get("target_id")
+                    target = current_room.players.get(target_id)
+                    if not target or target.id == current_player.id or target.caught or target.role != "hider":
+                        await send_json(ws, {"type": "error", "message": "Seleziona un nascondino valido da rivelare!"})
+                        continue
+                    current_player.points -= cfg["cost"]
+                    target.revealed_until = now + cfg["duration"]
+                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                    current_room.add_event(
+                        f"🎯 {current_player.name} ha RIVELATO la posizione di {target.name} per {cfg['duration']}s!",
+                        "danger",
+                    )
+
+                elif ability_id == "radar":
+                    current_player.points -= cfg["cost"]
+                    current_player.radar_until = now + cfg["duration"]
+                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                    await send_json(ws, {"type": "toast", "message": "📡 Impulso Radar attivo per 15s!"})
+
+                await broadcast_room(current_room)
+
+            elif action == "catch_player" and current_room and current_player:
+                if current_room.phase not in ("hiding", "playing"):
+                    continue
+                target_id = data.get("target_id")
+                target = current_room.players.get(target_id)
+                if not target or target.role != "hider" or target.caught:
+                    continue
+                # Seeker, Host, or the Hider themselves can confirm catch
+                if current_player.role == "seeker" or current_player.is_host or current_player.id == target.id:
+                    target.caught = True
+                    current_room.add_event(f"🚨 {target.name} è stato CATTURATO!", "danger")
+                    check_victory(current_room)
+                    await broadcast_room(current_room)
+
+    except Exception:
+        pass
+    finally:
+        if current_room and current_player:
+            current_player.connected = False
+            current_player.ws = None
+            await broadcast_room(current_room)
+
+    return ws
+
+
+async def index_handler(request: web.Request) -> web.FileResponse:
+    return web.FileResponse(STATIC_DIR / "index.html")
+
+
+async def on_startup(app: web.Application):
+    app["game_loop"] = asyncio.create_task(game_loop())
+
+
+async def on_cleanup(app: web.Application):
+    app["game_loop"].cancel()
+
+
+def create_app() -> web.Application:
+    app = web.Application()
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    app.router.add_get("/", index_handler)
+    app.router.add_get("/ws", ws_handler)
+    app.router.add_static("/static/", path=STATIC_DIR, name="static")
+    return app
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 8080))
+    print(f"=== Nascondino Arsego Server ===")
+    print(f"Apri nel browser: http://localhost:{port}")
+    web.run_app(create_app(), host="0.0.0.0", port=port)

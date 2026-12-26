@@ -1,0 +1,809 @@
+const ARSEGO_COORDS = [45.5401, 11.8781];
+
+const state = {
+  ws: null,
+  playerId: localStorage.getItem("na_player_id") || null,
+  roomCode: sessionStorage.getItem("na_room_code") || null,
+  playerName: localStorage.getItem("na_player_name") || "",
+  gameState: null,
+  activeTab: "map",
+  isSatellite: false,
+  testMode: false,
+
+  // Map layers
+  map: null,
+  osmLayer: null,
+  satLayer: null,
+  zoneCircle: null,
+  zoneCenterMarker: null,
+  playerMarkers: {},
+  selfAccuracyCircle: null,
+
+  // GPS state
+  watchId: null,
+  rawLat: null,
+  rawLng: null,
+  smoothedLat: null,
+  smoothedLng: null,
+  accuracy: null,
+  lastGoodFixAt: 0,
+  lastStepLat: null,
+  lastStepLng: null,
+  lastStepAt: 0,
+  pendingSteps: 0,
+  lastSentAt: 0,
+  wakeLock: null,
+};
+
+// DOM helpers
+const $ = (id) => document.getElementById(id);
+
+function showToast(msg) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => el.classList.add("hidden"), 3000);
+}
+
+function formatTimer(seconds) {
+  const s = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function bearingText(lat1, lng1, lat2, lng2) {
+  const toRad = (d) => (d * Math.PI) / 180;
+  const toDeg = (r) => (r * 180) / Math.PI;
+  const dLng = toRad(lng2 - lng1);
+  const y = Math.sin(dLng) * Math.cos(toRad(lat2));
+  const x =
+    Math.cos(toRad(lat1)) * Math.sin(toRad(lat2)) -
+    Math.sin(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.cos(dLng);
+  const brng = (toDeg(Math.atan2(y, x)) + 360) % 360;
+  const dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+  return dirs[Math.round(brng / 45) % 8];
+}
+
+// WebSocket Connection
+function connectWS(onOpenCallback) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    if (onOpenCallback) onOpenCallback();
+    return;
+  }
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  state.ws = ws;
+
+  ws.onopen = () => {
+    if (onOpenCallback) onOpenCallback();
+  };
+
+  ws.onmessage = (ev) => {
+    const data = JSON.parse(ev.data);
+    if (data.type === "error") {
+      showAuthError(data.message);
+      showToast(data.message);
+    } else if (data.type === "toast") {
+      showToast(data.message);
+    } else if (data.type === "joined") {
+      state.roomCode = data.room_code;
+      state.playerId = data.player_id;
+      localStorage.setItem("na_player_id", data.player_id);
+      sessionStorage.setItem("na_room_code", data.room_code);
+      enterGameScreen();
+    } else if (data.type === "state") {
+      state.gameState = data;
+      renderGameState();
+    }
+  };
+
+  ws.onclose = () => {
+    if (state.roomCode) {
+      setTimeout(() => {
+        connectWS(() => {
+          sendWS({
+            action: "join_room",
+            code: state.roomCode,
+            name: state.playerName || "Giocatore",
+            player_id: state.playerId,
+          });
+        });
+      }, 2000);
+    }
+  };
+}
+
+function sendWS(payload) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify(payload));
+  }
+}
+
+function showAuthError(msg) {
+  const box = $("auth-error");
+  box.textContent = msg;
+  box.classList.remove("hidden");
+}
+
+// Auth Screen Events
+$("player-name").value = state.playerName;
+
+$("btn-create-room").addEventListener("click", () => {
+  const name = $("player-name").value.trim();
+  if (!name) return showAuthError("Inserisci il tuo nome prima di continuare.");
+  state.playerName = name;
+  localStorage.setItem("na_player_name", name);
+  $("auth-error").classList.add("hidden");
+  connectWS(() => {
+    sendWS({ action: "create_room", name, player_id: state.playerId });
+  });
+});
+
+$("btn-join-room").addEventListener("click", () => {
+  const name = $("player-name").value.trim();
+  const code = $("room-code-input").value.trim().toUpperCase();
+  if (!name) return showAuthError("Inserisci il tuo nome.");
+  if (!code) return showAuthError("Inserisci il codice della stanza.");
+  state.playerName = name;
+  localStorage.setItem("na_player_name", name);
+  $("auth-error").classList.add("hidden");
+  connectWS(() => {
+    sendWS({ action: "join_room", code, name, player_id: state.playerId });
+  });
+});
+
+// Enter Game Screen
+function enterGameScreen() {
+  $("auth-screen").classList.remove("active");
+  $("game-screen").classList.add("active");
+  initMap();
+  startGPS();
+  requestWakeLock();
+}
+
+async function requestWakeLock() {
+  try {
+    if ("wakeLock" in navigator && !state.wakeLock) {
+      state.wakeLock = await navigator.wakeLock.request("screen");
+    }
+  } catch (_) {}
+}
+
+// Initialize Leaflet Map centered on Arsego
+function initMap() {
+  if (state.map) return;
+  const map = L.map("map", {
+    zoomControl: false,
+    attributionControl: false,
+  }).setView(ARSEGO_COORDS, 16);
+
+  state.osmLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
+  }).addTo(map);
+
+  state.satLayer = L.tileLayer(
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    { maxZoom: 19 }
+  );
+
+  state.zoneCircle = L.circle(ARSEGO_COORDS, {
+    radius: 350,
+    color: "#3b82f6",
+    weight: 3,
+    fillColor: "#3b82f6",
+    fillOpacity: 0.1,
+  }).addTo(map);
+
+  state.zoneCenterMarker = L.marker(ARSEGO_COORDS, {
+    draggable: true,
+    icon: L.divIcon({
+      className: "zone-center-ico",
+      html: `<div style="width:22px;height:22px;border-radius:50%;background:#3b82f6;border:3px solid #fff;box-shadow:0 0 12px #3b82f6;"></div>`,
+      iconSize: [22, 22],
+      iconAnchor: [11, 11],
+    }),
+  });
+
+  state.zoneCenterMarker.on("dragend", () => {
+    const pos = state.zoneCenterMarker.getLatLng();
+    sendWS({ action: "update_settings", center_lat: pos.lat, center_lng: pos.lng });
+  });
+
+  // Test mode click-to-move
+  map.on("click", (e) => {
+    if (!state.testMode) return;
+    processLocationFix(e.latlng.lat, e.latlng.lng, 4, true);
+  });
+
+  state.map = map;
+}
+
+// High-Accuracy GPS with Anti-Jitter & Step Counting
+function startGPS() {
+  if (!navigator.geolocation) {
+    $("gps-acc-text").textContent = "No GPS";
+    return;
+  }
+  if (state.watchId !== null) return;
+
+  state.watchId = navigator.geolocation.watchPosition(
+    (pos) => {
+      if (state.testMode) return;
+      const { latitude, longitude, accuracy } = pos.coords;
+      processLocationFix(latitude, longitude, accuracy, false);
+    },
+    (err) => {
+      $("gps-acc-text").textContent = "Permesso GPS";
+      $("hud-gps-badge").className = "pill pill-gps bad";
+      console.warn("GPS error:", err.message);
+    },
+    {
+      enableHighAccuracy: true,
+      maximumAge: 0,
+      timeout: 10000,
+    }
+  );
+}
+
+function processLocationFix(lat, lng, accuracy, isSimulated) {
+  const now = Date.now();
+  const acc = accuracy || 10;
+
+  // Reject noisy spikes if we already have a recent good fix
+  if (!isSimulated && state.smoothedLat !== null && acc > 60 && now - state.lastGoodFixAt < 15000) {
+    return;
+  }
+
+  state.rawLat = lat;
+  state.rawLng = lng;
+  state.accuracy = Math.round(acc);
+  state.lastGoodFixAt = now;
+
+  // Accuracy-weighted EMA smoothing
+  if (state.smoothedLat === null || isSimulated) {
+    state.smoothedLat = lat;
+    state.smoothedLng = lng;
+  } else {
+    const alpha = Math.min(0.85, Math.max(0.2, 15 / Math.max(acc, 8)));
+    state.smoothedLat = state.smoothedLat * (1 - alpha) + lat * alpha;
+    state.smoothedLng = state.smoothedLng * (1 - alpha) + lng * alpha;
+  }
+
+  // Update GPS badge
+  const badge = $("hud-gps-badge");
+  $("gps-acc-text").textContent = isSimulated ? "TEST ±4m" : `±${state.accuracy}m`;
+  badge.className = `pill pill-gps ${acc <= 15 ? "ok" : acc <= 35 ? "warn" : "bad"}`;
+
+  // Accuracy circle on map
+  if (state.map) {
+    if (!state.selfAccuracyCircle) {
+      state.selfAccuracyCircle = L.circle([state.smoothedLat, state.smoothedLng], {
+        radius: acc,
+        color: "#60a5fa",
+        weight: 1,
+        fillOpacity: 0.12,
+        interactive: false,
+      }).addTo(state.map);
+    } else {
+      state.selfAccuracyCircle.setLatLng([state.smoothedLat, state.smoothedLng]);
+      state.selfAccuracyCircle.setRadius(acc);
+    }
+  }
+
+  // Step calculation (anti-jitter + speed check)
+  if (state.lastStepLat === null) {
+    state.lastStepLat = state.smoothedLat;
+    state.lastStepLng = state.smoothedLng;
+    state.lastStepAt = now;
+  } else {
+    const dist = haversineMeters(state.lastStepLat, state.lastStepLng, state.smoothedLat, state.smoothedLng);
+    const dt = Math.max(0.5, (now - state.lastStepAt) / 1000);
+    const speed = dist / dt;
+    const minMove = isSimulated ? 1.5 : Math.max(3.0, acc * 0.45);
+
+    if (dist >= minMove && speed <= 11.5) {
+      const steps = Math.max(1, Math.round(dist / 0.75));
+      state.pendingSteps += steps;
+      state.lastStepLat = state.smoothedLat;
+      state.lastStepLng = state.smoothedLng;
+      state.lastStepAt = now;
+    }
+  }
+
+  // Send to server (throttle to every 1.2s max unless steps accumulated)
+  if (now - state.lastSentAt >= 1200 || state.pendingSteps > 0) {
+    const delta = state.pendingSteps;
+    state.pendingSteps = 0;
+    state.lastSentAt = now;
+    sendWS({
+      action: "update_location",
+      lat: state.smoothedLat,
+      lng: state.smoothedLng,
+      accuracy: state.accuracy,
+      steps_delta: delta,
+    });
+  }
+}
+
+// Heartbeat location sync every 4s
+setInterval(() => {
+  if (state.smoothedLat !== null && state.ws && state.ws.readyState === WebSocket.OPEN) {
+    const delta = state.pendingSteps;
+    state.pendingSteps = 0;
+    sendWS({
+      action: "update_location",
+      lat: state.smoothedLat,
+      lng: state.smoothedLng,
+      accuracy: state.accuracy,
+      steps_delta: delta,
+    });
+  }
+}, 4000);
+
+// Render Game State
+function renderGameState() {
+  const gs = state.gameState;
+  if (!gs) return;
+  const { room, self, players } = gs;
+
+  $("hud-room-code").textContent = room.code;
+  $("hud-points").textContent = self.points;
+  $("hud-steps").textContent = self.steps;
+  $("zone-radius-val").textContent = Math.round(room.current_radius);
+
+  // Role badge
+  const roleBadge = $("hud-role-badge");
+  if (self.caught) {
+    roleBadge.textContent = "Catturato";
+    roleBadge.className = "pill pill-role caught";
+  } else if (self.role === "seeker") {
+    roleBadge.textContent = "Cercatore";
+    roleBadge.className = "pill pill-role seeker";
+  } else {
+    roleBadge.textContent = "Nascondino";
+    roleBadge.className = "pill pill-role hider";
+  }
+
+  // Out of zone banner
+  if (self.out_of_zone && self.role === "hider" && !self.caught && room.phase === "playing") {
+    $("out-of-zone-banner").classList.remove("hidden");
+  } else {
+    $("out-of-zone-banner").classList.add("hidden");
+  }
+
+  // Active effects bar
+  const effBar = $("active-effects-bar");
+  const effects = [];
+  if (self.ghost_remaining > 0) effects.push(`👻 Oscurato: ${self.ghost_remaining}s`);
+  if (self.revealed_remaining > 0) effects.push(`🎯 Sei Rivelato: ${self.revealed_remaining}s`);
+  if (self.radar_remaining > 0) effects.push(`📡 Radar Attivo: ${self.radar_remaining}s`);
+  if (effects.length) {
+    effBar.innerHTML = effects.map((e) => `<span class="effect-pill">${e}</span>`).join("");
+    effBar.classList.remove("hidden");
+  } else {
+    effBar.classList.add("hidden");
+  }
+
+  // Lobby bar
+  if (room.phase === "lobby") {
+    $("lobby-bar").classList.remove("hidden");
+    if (self.is_host) {
+      $("lobby-host-controls").classList.remove("hidden");
+      $("lobby-guest-msg").classList.add("hidden");
+    } else {
+      $("lobby-host-controls").classList.add("hidden");
+      $("lobby-guest-msg").classList.remove("hidden");
+    }
+  } else {
+    $("lobby-bar").classList.add("hidden");
+  }
+
+  // End banner
+  if (room.phase === "ended") {
+    $("end-banner").classList.remove("hidden");
+    $("end-title").textContent = room.winner === "seekers" ? "🚨 Vincono i Cercatori!" : "🎉 Vincono i Nascondini!";
+    $("end-reason").textContent = room.end_reason;
+    if (self.is_host) $("btn-back-lobby").classList.remove("hidden");
+    else $("btn-back-lobby").classList.add("hidden");
+  } else {
+    $("end-banner").classList.add("hidden");
+  }
+
+  // Update Map Zone & Markers
+  updateMapEntities(room, self, players);
+
+  // Refresh open drawer
+  if (state.activeTab !== "map") {
+    renderDrawerContent();
+  }
+}
+
+// 1-second local countdown tick for smooth timers
+setInterval(() => {
+  const gs = state.gameState;
+  if (!gs) return;
+  const { room } = gs;
+  const now = Date.now() / 1000;
+  // Approximate server offset
+  const serverOffset = gs.server_time ? gs.server_time - now : 0;
+  const estNow = now + serverOffset;
+
+  if (room.phase === "lobby") {
+    $("phase-label").textContent = "LOBBY";
+    $("main-timer").textContent = `${room.settings.match_duration_min}:00`;
+    $("shrink-timer").textContent = `${room.settings.shrink_interval_min}:00`;
+  } else if (room.phase === "hiding") {
+    $("phase-label").textContent = "NASCONDITI!";
+    const rem = room.settings.hide_time_sec - (estNow - room.phase_started_at);
+    $("main-timer").textContent = formatTimer(rem);
+    $("shrink-timer").textContent = "--:--";
+  } else if (room.phase === "playing") {
+    $("phase-label").textContent = "IN CORSO";
+    $("main-timer").textContent = formatTimer(room.match_ends_at - estNow);
+    $("shrink-timer").textContent = formatTimer(room.next_shrink_at - estNow);
+  } else {
+    $("phase-label").textContent = "FINITA";
+    $("main-timer").textContent = "00:00";
+    $("shrink-timer").textContent = "00:00";
+  }
+}, 1000);
+
+function updateMapEntities(room, self, players) {
+  if (!state.map) return;
+  const center = [room.settings.center_lat, room.settings.center_lng];
+  state.zoneCircle.setLatLng(center);
+  state.zoneCircle.setRadius(room.current_radius);
+
+  // Show draggable center marker only to host in lobby
+  if (room.phase === "lobby" && self.is_host) {
+    state.zoneCenterMarker.setLatLng(center);
+    if (!state.map.hasLayer(state.zoneCenterMarker)) {
+      state.zoneCenterMarker.addTo(state.map);
+    }
+  } else if (state.map.hasLayer(state.zoneCenterMarker)) {
+    state.map.removeLayer(state.zoneCenterMarker);
+  }
+
+  const seenIds = new Set();
+  for (const p of players) {
+    if (p.lat === null || p.lng === null) continue;
+    seenIds.add(p.id);
+    const isSelf = p.id === self.id;
+
+    let dotClass = p.caught ? "caught" : p.role;
+    if (isSelf) dotClass += " self";
+    if (p.is_revealed || p.out_of_zone) dotClass += " revealed";
+
+    let extraLabel = "";
+    if (p.pos_mode === "ping" && p.ping_age !== null) {
+      extraLabel = ` (${p.ping_age}s fa)`;
+    } else if (p.out_of_zone && p.role === "hider" && !p.caught) {
+      extraLabel = " ⚠️FUORI";
+    } else if (p.is_revealed) {
+      extraLabel = " 🎯";
+    }
+
+    const icon = L.divIcon({
+      className: "player-marker",
+      html: `<div class="marker-dot ${dotClass}"></div><div class="marker-label">${escapeHtml(p.name)}${extraLabel}</div>`,
+      iconSize: [100, 34],
+      iconAnchor: [50, 9],
+    });
+
+    if (state.playerMarkers[p.id]) {
+      state.playerMarkers[p.id].setLatLng([p.lat, p.lng]);
+      state.playerMarkers[p.id].setIcon(icon);
+    } else {
+      state.playerMarkers[p.id] = L.marker([p.lat, p.lng], { icon }).addTo(state.map);
+    }
+  }
+
+  for (const id of Object.keys(state.playerMarkers)) {
+    if (!seenIds.has(id)) {
+      state.map.removeLayer(state.playerMarkers[id]);
+      delete state.playerMarkers[id];
+    }
+  }
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+// Top & Map Buttons
+$("btn-copy-code").addEventListener("click", () => {
+  const code = $("hud-room-code").textContent;
+  navigator.clipboard?.writeText(code).catch(() => {});
+  showToast(`Codice ${code} copiato!`);
+});
+
+$("btn-center-me").addEventListener("click", () => {
+  if (state.smoothedLat !== null) {
+    state.map.setView([state.smoothedLat, state.smoothedLng], 17);
+  } else {
+    showToast("In attesa del segnale GPS...");
+  }
+});
+
+$("btn-center-arsego").addEventListener("click", () => {
+  const gs = state.gameState;
+  const c = gs ? [gs.room.settings.center_lat, gs.room.settings.center_lng] : ARSEGO_COORDS;
+  state.map.setView(c, 16);
+});
+
+$("btn-toggle-sat").addEventListener("click", () => {
+  state.isSatellite = !state.isSatellite;
+  if (state.isSatellite) {
+    state.map.removeLayer(state.osmLayer);
+    state.satLayer.addTo(state.map);
+    showToast("🛰️ Vista Satellite");
+  } else {
+    state.map.removeLayer(state.satLayer);
+    state.osmLayer.addTo(state.map);
+    showToast("🗺️ Vista Mappa");
+  }
+});
+
+// Lobby Actions
+$("btn-randomize-roles").addEventListener("click", () => sendWS({ action: "randomize_roles" }));
+$("btn-start-game").addEventListener("click", () => sendWS({ action: "start_game" }));
+$("btn-back-lobby").addEventListener("click", () => sendWS({ action: "reset_lobby" }));
+
+// Bottom Nav & Drawer
+document.querySelectorAll(".nav-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const tab = btn.dataset.tab;
+    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.activeTab = tab;
+
+    if (tab === "map") {
+      $("drawer").classList.add("hidden");
+    } else {
+      $("drawer").classList.remove("hidden");
+      renderDrawerContent();
+    }
+  });
+});
+
+$("btn-close-drawer").addEventListener("click", () => {
+  $("drawer").classList.add("hidden");
+  document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
+  document.querySelector('.nav-btn[data-tab="map"]').classList.add("active");
+  state.activeTab = "map";
+});
+
+function renderDrawerContent() {
+  const gs = state.gameState;
+  if (!gs) return;
+  const body = $("drawer-body");
+  const title = $("drawer-title");
+
+  if (state.activeTab === "abilities") {
+    title.textContent = `⚡ Abilità & Quest (${gs.self.points} pt)`;
+    let html = "";
+
+    // Radar live seeker info if radar active
+    if (gs.self.radar_remaining > 0 && state.smoothedLat !== null) {
+      const seekers = gs.players.filter((p) => p.role === "seeker" && p.lat !== null);
+      const list = seekers
+        .map((s) => {
+          const d = Math.round(haversineMeters(state.smoothedLat, state.smoothedLng, s.lat, s.lng));
+          const dir = bearingText(state.smoothedLat, state.smoothedLng, s.lat, s.lng);
+          return `<div>🔴 <strong>${escapeHtml(s.name)}</strong>: ${d}m (${dir})</div>`;
+        })
+        .join("");
+      html += `<div class="card" style="border-color:#8b5cf6"><strong>📡 Radar Cercatori (${gs.self.radar_remaining}s)</strong>${list || "<div class='muted'>Nessun cercatore con GPS</div>"}</div>`;
+    }
+
+    html += `<h4>Abilità Attivabili</h4>`;
+    for (const ab of gs.abilities) {
+      const canUse = gs.room.phase === "playing" && !gs.self.caught && gs.self.points >= ab.cost && ab.cooldown_remaining === 0;
+      const btnLabel =
+        ab.cooldown_remaining > 0
+          ? `Ricarica ${ab.cooldown_remaining}s`
+          : `${ab.cost} pt`;
+      html += `
+        <div class="card">
+          <div class="card-row">
+            <div>
+              <strong>${escapeHtml(ab.name)}</strong>
+              <p class="muted">${escapeHtml(ab.description)}</p>
+            </div>
+            <button class="btn btn-purple btn-sm" ${canUse ? "" : "disabled"} onclick="triggerAbility('${ab.id}')">${btnLabel}</button>
+          </div>
+        </div>`;
+    }
+
+    html += `<h4 style="margin-top:6px;">Quest (1 passo = 1 punto)</h4>`;
+    for (const q of gs.quests) {
+      const pct = Math.min(100, Math.round((q.progress / q.target) * 100));
+      html += `
+        <div class="card">
+          <div class="card-row">
+            <strong>${q.completed ? "✅" : "🎯"} ${escapeHtml(q.title)}</strong>
+            <span class="muted">+${q.reward} pt</span>
+          </div>
+          <p class="muted">${escapeHtml(q.desc)} (${q.progress}/${q.target})</p>
+          <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+        </div>`;
+    }
+    body.innerHTML = html;
+  } else if (state.activeTab === "players") {
+    title.textContent = `👥 Giocatori (${gs.players.length})`;
+    body.innerHTML = gs.players
+      .map((p) => {
+        const badge = p.caught ? "💀 Catturato" : p.role === "seeker" ? "🔴 Cercatore" : "🟢 Nascondino";
+        let actions = "";
+        if (gs.room.phase === "lobby" && (gs.self.is_host || p.id === gs.self.id)) {
+          const nextRole = p.role === "hider" ? "seeker" : "hider";
+          const nextLabel = nextRole === "seeker" ? "Fai Cercatore" : "Fai Nascondino";
+          actions += `<button class="btn btn-secondary btn-sm" onclick="changeRole('${p.id}', '${nextRole}')">${nextLabel}</button>`;
+        }
+        if (
+          (gs.room.phase === "playing" || gs.room.phase === "hiding") &&
+          p.role === "hider" &&
+          !p.caught &&
+          (gs.self.role === "seeker" || gs.self.is_host || p.id === gs.self.id)
+        ) {
+          actions += `<button class="btn btn-danger btn-sm" onclick="catchPlayer('${p.id}')">Catturato!</button>`;
+        }
+        return `
+          <div class="card card-row">
+            <div>
+              <strong>${escapeHtml(p.name)} ${p.is_host ? "👑" : ""}</strong>
+              <div class="muted">${badge} ${p.connected ? "" : "• Disconnesso"}</div>
+            </div>
+            <div style="display:flex;gap:6px;">${actions}</div>
+          </div>`;
+      })
+      .join("");
+  } else if (state.activeTab === "settings") {
+    title.textContent = "⚙️ Zona Arsego & Regole";
+    const s = gs.room.settings;
+    const dis = gs.self.is_host && gs.room.phase === "lobby" ? "" : "disabled";
+    body.innerHTML = `
+      <div class="card setting-row">
+        <label>Raggio Iniziale Zona <span>${s.initial_radius}m</span></label>
+        <input type="range" min="50" max="2000" step="25" value="${s.initial_radius}" ${dis}
+          oninput="this.previousElementSibling.querySelector('span').textContent=this.value+'m'"
+          onchange="updateSetting('initial_radius', this.value)" />
+        ${
+          !dis
+            ? `<div style="display:flex;gap:8px;margin-top:6px;">
+                <button class="btn btn-secondary btn-sm" onclick="centerZoneOnArsego()">🏘️ Centra su Arsego</button>
+                <button class="btn btn-secondary btn-sm" onclick="centerZoneOnMe()">📍 Centra su di me</button>
+               </div>`
+            : `<p class="muted">Solo l'host in lobby può modificare la zona.</p>`
+        }
+      </div>
+
+      <div class="card setting-row">
+        <label>Raggio Minimo Finale <span>${s.min_radius}m</span></label>
+        <input type="range" min="20" max="300" step="10" value="${s.min_radius}" ${dis}
+          oninput="this.previousElementSibling.querySelector('span').textContent=this.value+'m'"
+          onchange="updateSetting('min_radius', this.value)" />
+      </div>
+
+      <div class="card setting-row">
+        <label>Durata Partita <span>${s.match_duration_min} min</span></label>
+        <input type="range" min="5" max="60" step="1" value="${s.match_duration_min}" ${dis}
+          oninput="this.previousElementSibling.querySelector('span').textContent=this.value+' min'"
+          onchange="updateSetting('match_duration_min', this.value)" />
+      </div>
+
+      <div class="card setting-row">
+        <label>Tempo per Nascondersi <span>${s.hide_time_sec}s</span></label>
+        <input type="range" min="15" max="180" step="15" value="${s.hide_time_sec}" ${dis}
+          oninput="this.previousElementSibling.querySelector('span').textContent=this.value+'s'"
+          onchange="updateSetting('hide_time_sec', this.value)" />
+      </div>
+
+      <div class="card setting-row">
+        <label>Restringi Zona Ogni <span>${s.shrink_interval_min} min</span></label>
+        <input type="range" min="1" max="10" step="1" value="${s.shrink_interval_min}" ${dis}
+          oninput="this.previousElementSibling.querySelector('span').textContent=this.value+' min'"
+          onchange="updateSetting('shrink_interval_min', this.value)" />
+      </div>
+
+      <div class="card setting-row">
+        <label>Aggiornamento Posizione Normale <span>${s.ping_interval_sec}s</span></label>
+        <input type="range" min="5" max="60" step="5" value="${s.ping_interval_sec}" ${dis}
+          oninput="this.previousElementSibling.querySelector('span').textContent=this.value+'s'"
+          onchange="updateSetting('ping_interval_sec', this.value)" />
+      </div>
+
+      <div class="card card-row">
+        <div>
+          <strong>🧪 Modalità Test GPS (PC)</strong>
+          <p class="muted">Clicca sulla mappa per simulare gli spostamenti.</p>
+        </div>
+        <button class="btn ${state.testMode ? "btn-accent" : "btn-secondary"} btn-sm" onclick="toggleTestMode()">
+          ${state.testMode ? "Attiva" : "Disattiva"}
+        </button>
+      </div>
+    `;
+  } else if (state.activeTab === "events") {
+    title.textContent = "📜 Cronologia Eventi";
+    body.innerHTML = [...gs.room.events]
+      .reverse()
+      .map((ev) => `<div class="event-item ${ev.kind}">${escapeHtml(ev.text)}</div>`)
+      .join("");
+  }
+}
+
+// Global handlers for inline onclick
+window.triggerAbility = (abilityId) => {
+  if (abilityId === "reveal") {
+    const gs = state.gameState;
+    const targets = gs.players.filter((p) => p.role === "hider" && !p.caught && p.id !== gs.self.id);
+    if (!targets.length) {
+      showToast("Nessun altro nascondino attivo da rivelare!");
+      return;
+    }
+    $("target-list").innerHTML = targets
+      .map(
+        (t) =>
+          `<button class="btn btn-danger" onclick="confirmReveal('${t.id}')">🎯 ${escapeHtml(t.name)}</button>`
+      )
+      .join("");
+    $("target-modal").classList.remove("hidden");
+  } else {
+    sendWS({ action: "use_ability", ability_id: abilityId });
+  }
+};
+
+window.confirmReveal = (targetId) => {
+  $("target-modal").classList.add("hidden");
+  sendWS({ action: "use_ability", ability_id: "reveal", target_id: targetId });
+};
+
+$("btn-cancel-target").addEventListener("click", () => {
+  $("target-modal").classList.add("hidden");
+});
+
+window.changeRole = (targetId, role) => {
+  sendWS({ action: "set_role", target_id: targetId, role });
+};
+
+window.catchPlayer = (targetId) => {
+  sendWS({ action: "catch_player", target_id: targetId });
+};
+
+window.updateSetting = (key, value) => {
+  sendWS({ action: "update_settings", [key]: Number(value) });
+};
+
+window.centerZoneOnArsego = () => {
+  sendWS({ action: "update_settings", center_lat: ARSEGO_COORDS[0], center_lng: ARSEGO_COORDS[1] });
+  state.map.setView(ARSEGO_COORDS, 16);
+};
+
+window.centerZoneOnMe = () => {
+  if (state.smoothedLat === null) return showToast("Segnale GPS non ancora pronto!");
+  sendWS({ action: "update_settings", center_lat: state.smoothedLat, center_lng: state.smoothedLng });
+  state.map.setView([state.smoothedLat, state.smoothedLng], 16);
+};
+
+window.toggleTestMode = () => {
+  state.testMode = !state.testMode;
+  showToast(state.testMode ? "🧪 Modalità Test attiva: clicca sulla mappa!" : "📍 GPS Reale riattivato");
+  renderDrawerContent();
+};
