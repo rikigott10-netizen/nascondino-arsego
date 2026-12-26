@@ -1018,7 +1018,7 @@ function renderDrawerContent(force = false) {
         </button>
       </div>
 
-      <h4 style="margin-top:6px;">🎮 Modalità Extra (OFF di default)</h4>
+      <h4 style="margin-top:6px;">🎮 Modalità Extra (attive di default)</h4>
       ${[
         ["enable_flash_quests", "⚡ Sfida Lampo", "Ogni pochi minuti compare una mini-quest a tempo (es. 50 passi in 60s) con +80 pt bonus."],
         ["enable_quick_chat", "💬 Messaggi Rapidi", "Aggiunge pulsanti rapidi nella scheda Eventi per avvisare gli amici senza aprire WhatsApp."],
