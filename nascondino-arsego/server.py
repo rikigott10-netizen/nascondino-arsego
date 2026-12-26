@@ -160,7 +160,7 @@ class RoomSettings:
     shrink_pct: int = 25       # % reduction per shrink
     ping_interval_sec: int = 20
     # Optional features (ALL OFF by default)
-    enable_decoy: bool = False
+    enable_decoy: bool = True
     enable_flash_quests: bool = False
     enable_quick_chat: bool = False
     enable_infection: bool = False
@@ -303,8 +303,6 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
 
     abilities_view = []
     for key, cfg in ABILITY_CONFIG.items():
-        if key == "decoy" and not room.settings.enable_decoy:
-            continue
         cd_until = viewer.cooldowns.get(key, 0.0)
         abilities_view.append({
             "id": key,
@@ -314,7 +312,7 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
 
     # Active decoy markers visible to seekers (as fake hider pings)
     decoys_view = []
-    if room.settings.enable_decoy and room.phase == "playing":
+    if room.phase == "playing":
         for p in room.players.values():
             if p.decoy_until > now and p.decoy_lat is not None and p.decoy_lng is not None:
                 if viewer.role == "seeker" or p.id == viewer.id:
@@ -844,7 +842,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     current_player.abilities_used += 1
                     await send_json(ws, {"type": "toast", "message": "📡 Impulso Radar attivo per 15s!"})
 
-                elif ability_id == "decoy" and current_room.settings.enable_decoy:
+                elif ability_id == "decoy":
                     if current_player.lat is None or current_player.lng is None:
                         await send_json(ws, {"type": "error", "message": "GPS non ancora pronto!"})
                         continue
