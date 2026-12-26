@@ -41,7 +41,27 @@ ABILITY_CONFIG = {
         "cooldown": 35,
         "description": "Mostra distanza e direzione esatta di tutti i cercatori per 15s.",
     },
+    "decoy": {
+        "name": "Falso Segnale",
+        "cost": 90,
+        "duration": 30,
+        "cooldown": 50,
+        "description": "Piazza un finto puntino vicino a te per confondere i cercatori per 30s.",
+    },
 }
+
+QUICK_MESSAGES = [
+    "🟢 Sono al sicuro!",
+    "🚨 Cercatore qui vicino!",
+    "🏃 Sto cambiando zona!",
+    "🆘 Aiutami!",
+]
+
+
+def offset_latlng(lat: float, lng: float, dist_m: float, bearing_rad: float):
+    d_lat = (dist_m * math.cos(bearing_rad)) / 111320.0
+    d_lng = (dist_m * math.sin(bearing_rad)) / (111320.0 * max(0.2, math.cos(math.radians(lat))))
+    return lat + d_lat, lng + d_lng
 
 QUEST_DEFINITIONS = [
     {"id": "steps_50", "title": "Primi Passi", "desc": "Fai 50 passi in partita", "target": 50, "reward": 30, "type": "steps"},
@@ -96,6 +116,13 @@ class Player:
     cooldowns: Dict[str, float] = field(default_factory=dict)
     completed_quests: List[str] = field(default_factory=list)
     safe_shrinks_survived: int = 0
+    abilities_used: int = 0
+    catches: int = 0
+    drops_collected: int = 0
+    flash_start_steps: int = 0
+    decoy_lat: Optional[float] = None
+    decoy_lng: Optional[float] = None
+    decoy_until: float = 0.0
     ws: Optional[web.WebSocketResponse] = field(default=None, repr=False)
 
     def reset_for_match(self):
@@ -112,6 +139,13 @@ class Player:
         self.cooldowns = {}
         self.completed_quests = []
         self.safe_shrinks_survived = 0
+        self.abilities_used = 0
+        self.catches = 0
+        self.drops_collected = 0
+        self.flash_start_steps = 0
+        self.decoy_lat = None
+        self.decoy_lng = None
+        self.decoy_until = 0.0
 
 
 @dataclass
@@ -125,6 +159,13 @@ class RoomSettings:
     shrink_interval_min: int = 3
     shrink_pct: int = 25       # % reduction per shrink
     ping_interval_sec: int = 20
+    # Optional features (ALL OFF by default)
+    enable_decoy: bool = False
+    enable_flash_quests: bool = False
+    enable_quick_chat: bool = False
+    enable_infection: bool = False
+    enable_drops: bool = False
+    enable_stats: bool = False
 
 
 @dataclass
@@ -145,6 +186,11 @@ class Room:
     winner: Optional[str] = None  # "hiders" | "seekers"
     end_reason: str = ""
     events: List[dict] = field(default_factory=list)
+    # Optional dynamic mechanics state
+    drop: Optional[dict] = None          # {"lat": float, "lng": float, "reward": int}
+    next_drop_at: float = 0.0
+    flash_quest: Optional[dict] = None   # {"title": str, "desc": str, "target": int, "reward": int, "ends_at": float, "winners": []}
+    next_flash_at: float = 0.0
 
     def add_event(self, text: str, kind: str = "info"):
         self.events.append({
@@ -257,12 +303,62 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
 
     abilities_view = []
     for key, cfg in ABILITY_CONFIG.items():
+        if key == "decoy" and not room.settings.enable_decoy:
+            continue
         cd_until = viewer.cooldowns.get(key, 0.0)
         abilities_view.append({
             "id": key,
             **cfg,
             "cooldown_remaining": max(0, round(cd_until - now)),
         })
+
+    # Active decoy markers visible to seekers (as fake hider pings)
+    decoys_view = []
+    if room.settings.enable_decoy and room.phase == "playing":
+        for p in room.players.values():
+            if p.decoy_until > now and p.decoy_lat is not None and p.decoy_lng is not None:
+                if viewer.role == "seeker" or p.id == viewer.id:
+                    decoys_view.append({
+                        "id": f"decoy-{p.id}",
+                        "name": p.name,
+                        "lat": p.decoy_lat,
+                        "lng": p.decoy_lng,
+                        "is_own": p.id == viewer.id,
+                    })
+
+    # Flash quest progress for viewer
+    flash_view = None
+    if room.settings.enable_flash_quests and room.flash_quest and room.flash_quest["ends_at"] > now:
+        fq = room.flash_quest
+        prog = max(0, viewer.steps - viewer.flash_start_steps)
+        flash_view = {
+            "title": fq["title"],
+            "desc": fq["desc"],
+            "target": fq["target"],
+            "reward": fq["reward"],
+            "progress": min(prog, fq["target"]),
+            "remaining": max(0, round(fq["ends_at"] - now)),
+            "completed": viewer.id in fq["winners"],
+        }
+
+    # End-game stats leaderboard
+    stats_view = None
+    if room.settings.enable_stats and room.phase == "ended":
+        board = []
+        for p in room.players.values():
+            score = p.steps + p.abilities_used * 60 + p.catches * 120 + p.drops_collected * 80
+            board.append({
+                "id": p.id,
+                "name": p.name,
+                "role": p.role,
+                "steps": p.steps,
+                "abilities_used": p.abilities_used,
+                "catches": p.catches,
+                "drops_collected": p.drops_collected,
+                "score": score,
+            })
+        board.sort(key=lambda x: x["score"], reverse=True)
+        stats_view = board
 
     return {
         "type": "state",
@@ -281,6 +377,11 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             "end_reason": room.end_reason,
             "settings": asdict(room.settings),
             "events": room.events[-15:],
+            "drop": room.drop if room.settings.enable_drops else None,
+            "flash_quest": flash_view,
+            "decoys": decoys_view,
+            "quick_messages": QUICK_MESSAGES if room.settings.enable_quick_chat else [],
+            "stats": stats_view,
         },
         "self": {
             "id": viewer.id,
@@ -335,11 +436,20 @@ def check_victory(room: Room):
         return
     hiders = [p for p in room.players.values() if p.role == "hider"]
     alive_hiders = [p for p in hiders if not p.caught]
-    if hiders and not alive_hiders:
+    if not alive_hiders:
         room.phase = "ended"
         room.winner = "seekers"
-        room.end_reason = "Tutti i nascondini sono stati catturati!"
-        room.add_event("🚨 Tutti i nascondini catturati! Vincono i Cercatori!", "win")
+        room.end_reason = (
+            "Tutti i nascondini sono stati infettati!"
+            if room.settings.enable_infection
+            else "Tutti i nascondini sono stati catturati!"
+        )
+        room.add_event(
+            "🧟 Tutti infettati! Vincono i Cercatori!"
+            if room.settings.enable_infection
+            else "🚨 Tutti i nascondini catturati! Vincono i Cercatori!",
+            "win",
+        )
 
 
 async def game_loop():
@@ -358,6 +468,10 @@ async def game_loop():
                     room.next_shrink_at = now + room.settings.shrink_interval_min * 60
                     room.last_ping_at = now
                     room.shrink_warned = False
+                    room.drop = None
+                    room.next_drop_at = now + 90  # first drop after 1.5 min if enabled
+                    room.flash_quest = None
+                    room.next_flash_at = now + 120  # first flash quest after 2 min if enabled
                     # Initial ping for all hiders
                     for p in room.players.values():
                         if p.lat is not None and p.lng is not None:
@@ -413,6 +527,36 @@ async def game_loop():
                     # Evaluate time-based quests
                     for p in room.players.values():
                         evaluate_quests(room, p, now)
+
+                    # Optional: spawn golden point drop inside safe zone
+                    if room.settings.enable_drops and room.drop is None and now >= room.next_drop_at:
+                        r = max(20.0, room.current_radius * 0.72) * math.sqrt(random.random())
+                        ang = random.uniform(0, 2 * math.pi)
+                        d_lat, d_lng = offset_latlng(room.settings.center_lat, room.settings.center_lng, r, ang)
+                        room.drop = {"lat": d_lat, "lng": d_lng, "reward": 100}
+                        room.add_event("💰 Cassa Punti comparsa nella safe zone! (+100 pt al primo nascondino)", "quest")
+                        changed = True
+
+                    # Optional: flash quest lifecycle
+                    if room.settings.enable_flash_quests:
+                        if room.flash_quest and now >= room.flash_quest["ends_at"]:
+                            room.flash_quest = None
+                            room.next_flash_at = now + 180
+                            changed = True
+                        elif room.flash_quest is None and now >= room.next_flash_at:
+                            target_steps = random.choice([35, 50, 65])
+                            room.flash_quest = {
+                                "title": "Sfida Lampo!",
+                                "desc": f"Fai {target_steps} passi in 60s",
+                                "target": target_steps,
+                                "reward": 80,
+                                "ends_at": now + 60,
+                                "winners": [],
+                            }
+                            for p in room.players.values():
+                                p.flash_start_steps = p.steps
+                            room.add_event(f"⚡ SFIDA LAMPO: fai {target_steps} passi in 60s (+80 pt)!", "quest")
+                            changed = True
 
             if changed:
                 await broadcast_room(room)
@@ -503,6 +647,16 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     s.shrink_pct = max(10, min(50, int(data["shrink_pct"])))
                 if "ping_interval_sec" in data:
                     s.ping_interval_sec = max(5, min(60, int(data["ping_interval_sec"])))
+                for bool_key in (
+                    "enable_decoy",
+                    "enable_flash_quests",
+                    "enable_quick_chat",
+                    "enable_infection",
+                    "enable_drops",
+                    "enable_stats",
+                ):
+                    if bool_key in data:
+                        setattr(s, bool_key, bool(data[bool_key]))
                 await broadcast_room(current_room)
 
             elif action == "set_role" and current_room and current_player:
@@ -546,6 +700,8 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 current_room.shrink_warned = False
                 current_room.winner = None
                 current_room.end_reason = ""
+                current_room.drop = None
+                current_room.flash_quest = None
                 for p in current_room.players.values():
                     p.reset_for_match()
                 current_room.add_event(
@@ -600,6 +756,28 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     elif was_out and not is_out:
                         current_room.add_event(f"✅ {current_player.name} è rientrato nella safe zone.", "info")
 
+                # Check golden drop pickup (optional)
+                if (
+                    current_room.settings.enable_drops
+                    and current_room.drop is not None
+                    and current_room.phase == "playing"
+                    and current_player.role == "hider"
+                    and not current_player.caught
+                ):
+                    d_drop = haversine_m(
+                        current_player.lat,
+                        current_player.lng,
+                        current_room.drop["lat"],
+                        current_room.drop["lng"],
+                    )
+                    if d_drop <= 22.0:
+                        reward = current_room.drop["reward"]
+                        current_player.points += reward
+                        current_player.drops_collected += 1
+                        current_room.drop = None
+                        current_room.next_drop_at = now + 150
+                        current_room.add_event(f"💰 {current_player.name} ha preso la Cassa Punti (+{reward} pt)!", "quest")
+
                 # Steps & points (1 step = 1 point) during hiding/playing
                 if current_room.phase in ("hiding", "playing") and not current_player.caught and steps_delta > 0:
                     # Cap steps_delta per packet to prevent abuse
@@ -607,6 +785,18 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     current_player.steps += capped
                     current_player.points += capped
                     evaluate_quests(current_room, current_player, now)
+                    # Check flash quest completion
+                    if (
+                        current_room.settings.enable_flash_quests
+                        and current_room.flash_quest
+                        and current_room.flash_quest["ends_at"] > now
+                        and current_player.id not in current_room.flash_quest["winners"]
+                    ):
+                        fq = current_room.flash_quest
+                        if (current_player.steps - current_player.flash_start_steps) >= fq["target"]:
+                            fq["winners"].append(current_player.id)
+                            current_player.points += fq["reward"]
+                            current_room.add_event(f"⚡ {current_player.name} ha vinto la Sfida Lampo (+{fq['reward']} pt)!", "quest")
 
                 await broadcast_room(current_room)
 
@@ -629,6 +819,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     current_player.points -= cfg["cost"]
                     current_player.ghost_until = now + cfg["duration"]
                     current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                    current_player.abilities_used += 1
                     current_room.add_event(f"👻 Qualcuno ha attivato Oscura Posizione!", "ability")
 
                 elif ability_id == "reveal":
@@ -640,6 +831,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     current_player.points -= cfg["cost"]
                     target.revealed_until = now + cfg["duration"]
                     current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                    current_player.abilities_used += 1
                     current_room.add_event(
                         f"🎯 {current_player.name} ha RIVELATO la posizione di {target.name} per {cfg['duration']}s!",
                         "danger",
@@ -649,8 +841,34 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     current_player.points -= cfg["cost"]
                     current_player.radar_until = now + cfg["duration"]
                     current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                    current_player.abilities_used += 1
                     await send_json(ws, {"type": "toast", "message": "📡 Impulso Radar attivo per 15s!"})
 
+                elif ability_id == "decoy" and current_room.settings.enable_decoy:
+                    if current_player.lat is None or current_player.lng is None:
+                        await send_json(ws, {"type": "error", "message": "GPS non ancora pronto!"})
+                        continue
+                    current_player.points -= cfg["cost"]
+                    current_player.abilities_used += 1
+                    current_player.cooldowns[ability_id] = now + cfg["cooldown"]
+                    # Place decoy 75-135m away in a random direction
+                    dist_m = random.uniform(75.0, min(135.0, max(85.0, current_room.current_radius * 0.6)))
+                    ang = random.uniform(0, 2 * math.pi)
+                    d_lat, d_lng = offset_latlng(current_player.lat, current_player.lng, dist_m, ang)
+                    current_player.decoy_lat = d_lat
+                    current_player.decoy_lng = d_lng
+                    current_player.decoy_until = now + cfg["duration"]
+                    current_room.add_event("🎭 Qualcuno ha piazzato un Falso Segnale!", "ability")
+
+                await broadcast_room(current_room)
+
+            elif action == "send_quick_msg" and current_room and current_player:
+                if not current_room.settings.enable_quick_chat:
+                    continue
+                text = (data.get("text") or "").strip()
+                if text not in QUICK_MESSAGES:
+                    continue
+                current_room.add_event(f"💬 {current_player.name}: {text}", "info")
                 await broadcast_room(current_room)
 
             elif action == "catch_player" and current_room and current_player:
@@ -662,8 +880,15 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     continue
                 # Seeker, Host, or the Hider themselves can confirm catch
                 if current_player.role == "seeker" or current_player.is_host or current_player.id == target.id:
-                    target.caught = True
-                    current_room.add_event(f"🚨 {target.name} è stato CATTURATO!", "danger")
+                    if current_player.role == "seeker" and current_player.id != target.id:
+                        current_player.catches += 1
+                    if current_room.settings.enable_infection:
+                        target.role = "seeker"
+                        target.caught = False
+                        current_room.add_event(f"🧟 INFEZIONE! {target.name} è stato preso ed è ora un CERCATORE!", "danger")
+                    else:
+                        target.caught = True
+                        current_room.add_event(f"🚨 {target.name} è stato CATTURATO!", "danger")
                     check_victory(current_room)
                     await broadcast_room(current_room)
 
