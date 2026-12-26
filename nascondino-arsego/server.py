@@ -854,6 +854,22 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 current_room.add_event("🔄 Tornati in lobby.", "info")
                 await broadcast_room(current_room)
 
+            elif action == "reset_points" and current_room and current_player:
+                if not current_player.is_host:
+                    continue
+                target_id = data.get("target_id")
+                if target_id:
+                    target = current_room.players.get(target_id)
+                    if not target:
+                        continue
+                    target.points = 0
+                    current_room.add_event(f"🔄 {current_player.name} ha azzerato i punti di {target.name}!", "warn")
+                else:
+                    for p in current_room.players.values():
+                        p.points = 0
+                    current_room.add_event(f"🔄 {current_player.name} ha azzerato i punti di tutti!", "warn")
+                await broadcast_room(current_room)
+
             elif action == "update_location" and current_room and current_player:
                 lat = data.get("lat")
                 lng = data.get("lng")
