@@ -163,9 +163,9 @@ class RoomSettings:
     enable_decoy: bool = True
     enable_flash_quests: bool = False
     enable_quick_chat: bool = False
-    enable_infection: bool = False
+    enable_infection: bool = True
     enable_drops: bool = False
-    enable_stats: bool = False
+    enable_stats: bool = True
 
 
 @dataclass
