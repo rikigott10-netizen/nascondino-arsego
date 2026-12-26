@@ -1018,13 +1018,11 @@ function renderDrawerContent(force = false) {
         </button>
       </div>
 
-      <h4 style="margin-top:6px;">🎮 Modalità Extra (tutte OFF di default)</h4>
+      <h4 style="margin-top:6px;">🎮 Modalità Extra (OFF di default)</h4>
       ${[
         ["enable_flash_quests", "⚡ Sfida Lampo", "Ogni pochi minuti compare una mini-quest a tempo (es. 50 passi in 60s) con +80 pt bonus."],
         ["enable_quick_chat", "💬 Messaggi Rapidi", "Aggiunge pulsanti rapidi nella scheda Eventi per avvisare gli amici senza aprire WhatsApp."],
-        ["enable_infection", "🧟 Modalità Infezione", "Quando un nascondino viene catturato diventa un Cercatore e aiuta a prendere gli altri!"],
         ["enable_drops", "💰 Cassa Punti (Drop)", "Ogni 2.5 min compare un pallino dorato in safe zone: il primo nascondino che ci arriva prende +100 pt."],
-        ["enable_stats", "🏆 Classifica & Statistiche", "A fine partita mostra il podio MVP con passi fatti, abilità usate e catture."],
       ]
         .map(
           ([key, label, desc]) => `
