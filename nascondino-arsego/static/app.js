@@ -7,6 +7,8 @@ const state = {
   playerName: localStorage.getItem("na_player_name") || "",
   gameState: null,
   activeTab: "map",
+  renderedTab: null,
+  renderedSettingsKey: null,
   isSatellite: false,
   testMode: false,
 
@@ -189,15 +191,23 @@ function initMap() {
     zoomControl: false,
     attributionControl: false,
     dragging: true,
+    inertia: true,
     touchZoom: true,
     scrollWheelZoom: true,
     doubleClickZoom: true,
     boxZoom: true,
+    tap: false,
     bounceAtZoomLimits: false,
   }).setView(ARSEGO_COORDS, 16);
 
+  map.dragging.enable();
+  map.touchZoom.enable();
+
   // Ensure Leaflet recalculates container size properly on mobile/resize
-  setTimeout(() => map.invalidateSize(), 150);
+  setTimeout(() => {
+    map.invalidateSize();
+    map.dragging.enable();
+  }, 200);
   window.addEventListener("resize", () => map.invalidateSize());
 
   state.osmLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
@@ -215,6 +225,7 @@ function initMap() {
     weight: 3,
     fillColor: "#3b82f6",
     fillOpacity: 0.1,
+    interactive: false,
   }).addTo(map);
 
   state.zoneCenterMarker = L.marker(ARSEGO_COORDS, {
@@ -588,7 +599,7 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
       $("drawer").classList.add("hidden");
     } else {
       $("drawer").classList.remove("hidden");
-      renderDrawerContent();
+      renderDrawerContent(true);
     }
   });
 });
@@ -600,11 +611,22 @@ $("btn-close-drawer").addEventListener("click", () => {
   state.activeTab = "map";
 });
 
-function renderDrawerContent() {
+function renderDrawerContent(force = false) {
   const gs = state.gameState;
   if (!gs) return;
   const body = $("drawer-body");
   const title = $("drawer-title");
+
+  // Never wipe the settings form while the user is typing or viewing search results
+  if (state.activeTab === "settings") {
+    const key = `${gs.room.phase}-${gs.self.is_host}`;
+    const alreadyBuilt = state.renderedTab === "settings" && state.renderedSettingsKey === key && $("place-search-input");
+    if (!force && alreadyBuilt) {
+      return;
+    }
+    state.renderedSettingsKey = key;
+  }
+  state.renderedTab = state.activeTab;
 
   if (state.activeTab === "abilities") {
     title.textContent = `⚡ Abilità & Quest (${gs.self.points} pt)`;
@@ -693,7 +715,8 @@ function renderDrawerContent() {
       <div class="card setting-row">
         <label>📍 Cambia Paese / Città (default: Arsego)</label>
         <div style="display:flex;gap:8px;">
-          <input id="place-search-input" type="text" placeholder="Es. Camposampiero, Padova, Piazza..." ${dis} style="padding:10px 12px;font-size:0.9rem;" />
+          <input id="place-search-input" type="text" placeholder="Es. Camposampiero, Padova, Piazza..." ${dis} style="padding:10px 12px;font-size:0.9rem;"
+            onkeydown="if(event.key==='Enter'){event.preventDefault();searchPlace();}" />
           <button class="btn btn-primary btn-sm" ${dis} onclick="searchPlace()">Cerca</button>
         </div>
         <div id="place-search-results" style="display:flex;flex-direction:column;gap:6px;margin-top:4px;"></div>
@@ -869,5 +892,5 @@ window.centerZoneOnMe = () => {
 window.toggleTestMode = () => {
   state.testMode = !state.testMode;
   showToast(state.testMode ? "🧪 Modalità Test attiva: clicca sulla mappa!" : "📍 GPS Reale riattivato");
-  renderDrawerContent();
+  renderDrawerContent(true);
 };
