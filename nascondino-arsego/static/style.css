@@ -245,6 +245,12 @@ input:focus {
   background: #0f172a;
 }
 
+.leaflet-overlay-pane canvas,
+.leaflet-overlay-pane svg {
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
+}
+
 /* TOP HUD */
 .top-hud {
   position: absolute;

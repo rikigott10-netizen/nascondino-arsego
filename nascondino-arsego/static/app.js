@@ -11,7 +11,7 @@ const state = {
   activeTab: "map",
   renderedTab: null,
   renderedSettingsKey: null,
-  isSatellite: false,
+  isSatellite: true,
   testMode: false,
   soundEnabled: localStorage.getItem("na_sound") !== "0",
   audioCtx: null,
@@ -306,12 +306,29 @@ async function requestWakeLock() {
   } catch (_) {}
 }
 
+// Build a real geodesic circle polygon (72 vertices) so leaflet-rotate NEVER stretches/glitches it
+function buildGeoCircle(lat, lng, radiusM, segments = 72) {
+  const pts = [];
+  const earthR = 6371000;
+  const latRad = (lat * Math.PI) / 180;
+  const dLat = (radiusM / earthR) * (180 / Math.PI);
+  const dLng = dLat / Math.max(0.2, Math.cos(latRad));
+  for (let i = 0; i < segments; i++) {
+    const theta = (2 * Math.PI * i) / segments;
+    pts.push([lat + dLat * Math.sin(theta), lng + dLng * Math.cos(theta)]);
+  }
+  return pts;
+}
+
 // Initialize Leaflet Map centered on Arsego
 function initMap() {
   if (state.map) return;
+  const canvasRenderer = L.canvas({ padding: 1.0 });
   const map = L.map("map", {
     zoomControl: false,
     attributionControl: false,
+    renderer: canvasRenderer,
+    preferCanvas: true,
     dragging: true,
     inertia: true,
     touchZoom: true,
@@ -338,20 +355,21 @@ function initMap() {
 
   state.osmLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 19,
-  }).addTo(map);
+  });
 
   state.satLayer = L.tileLayer(
     "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
     { maxZoom: 19 }
-  );
+  ).addTo(map);
 
-  state.zoneCircle = L.circle(ARSEGO_COORDS, {
-    radius: 350,
+  state.zoneCircleKey = `${ARSEGO_COORDS[0]},${ARSEGO_COORDS[1]},350`;
+  state.zoneCircle = L.polygon(buildGeoCircle(ARSEGO_COORDS[0], ARSEGO_COORDS[1], 350), {
     color: "#3b82f6",
     weight: 3,
     fillColor: "#3b82f6",
     fillOpacity: 0.1,
     interactive: false,
+    renderer: canvasRenderer,
   }).addTo(map);
 
   state.zoneCenterMarker = L.marker(ARSEGO_COORDS, {
@@ -434,19 +452,19 @@ function processLocationFix(lat, lng, accuracy, isSimulated) {
   $("gps-acc-text").textContent = isSimulated ? "TEST ±4m" : `±${state.accuracy}m`;
   badge.className = `pill pill-gps ${acc <= 15 ? "ok" : acc <= 35 ? "warn" : "bad"}`;
 
-  // Accuracy circle on map
+  // Accuracy circle on map (geodesic polygon so it stays rock-solid during rotation)
   if (state.map) {
+    const accPts = buildGeoCircle(state.smoothedLat, state.smoothedLng, acc, 48);
     if (!state.selfAccuracyCircle) {
-      state.selfAccuracyCircle = L.circle([state.smoothedLat, state.smoothedLng], {
-        radius: acc,
+      state.selfAccuracyCircle = L.polygon(accPts, {
         color: "#60a5fa",
         weight: 1,
+        fillColor: "#60a5fa",
         fillOpacity: 0.12,
         interactive: false,
       }).addTo(state.map);
     } else {
-      state.selfAccuracyCircle.setLatLng([state.smoothedLat, state.smoothedLng]);
-      state.selfAccuracyCircle.setRadius(acc);
+      state.selfAccuracyCircle.setLatLngs(accPts);
     }
   }
 
@@ -700,8 +718,11 @@ setInterval(updateTimers, 200);
 function updateMapEntities(room, self, players) {
   if (!state.map) return;
   const center = [room.settings.center_lat, room.settings.center_lng];
-  state.zoneCircle.setLatLng(center);
-  state.zoneCircle.setRadius(room.current_radius);
+  const zoneKey = `${center[0].toFixed(6)},${center[1].toFixed(6)},${room.current_radius}`;
+  if (zoneKey !== state.zoneCircleKey) {
+    state.zoneCircleKey = zoneKey;
+    state.zoneCircle.setLatLngs(buildGeoCircle(center[0], center[1], room.current_radius));
+  }
 
   // Show draggable center marker only to host in lobby
   if (room.phase === "lobby" && self.is_host) {
