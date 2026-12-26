@@ -12,7 +12,6 @@ const state = {
   renderedTab: null,
   renderedSettingsKey: null,
   isSatellite: true,
-  testMode: false,
   soundEnabled: localStorage.getItem("na_sound") !== "0",
   audioCtx: null,
   seenEventIds: new Set(),
@@ -552,12 +551,6 @@ function initMap() {
     sendWS({ action: "update_settings", center_lat: pos.lat, center_lng: pos.lng });
   });
 
-  // Test mode click-to-move
-  map.on("click", (e) => {
-    if (!state.testMode) return;
-    processLocationFix(e.latlng.lat, e.latlng.lng, 4, true);
-  });
-
   state.map = map;
 }
 
@@ -571,9 +564,8 @@ function startGPS() {
 
   state.watchId = navigator.geolocation.watchPosition(
     (pos) => {
-      if (state.testMode) return;
       const { latitude, longitude, accuracy } = pos.coords;
-      processLocationFix(latitude, longitude, accuracy, false);
+      processLocationFix(latitude, longitude, accuracy);
     },
     (err) => {
       $("gps-acc-text").textContent = "Permesso GPS";
@@ -588,12 +580,12 @@ function startGPS() {
   );
 }
 
-function processLocationFix(lat, lng, accuracy, isSimulated) {
+function processLocationFix(lat, lng, accuracy) {
   const now = Date.now();
   const acc = accuracy || 10;
 
   // Reject noisy spikes if we already have a recent good fix
-  if (!isSimulated && state.smoothedLat !== null && acc > 60 && now - state.lastGoodFixAt < 15000) {
+  if (state.smoothedLat !== null && acc > 60 && now - state.lastGoodFixAt < 15000) {
     return;
   }
 
@@ -603,7 +595,7 @@ function processLocationFix(lat, lng, accuracy, isSimulated) {
   state.lastGoodFixAt = now;
 
   // Accuracy-weighted EMA smoothing
-  if (state.smoothedLat === null || isSimulated) {
+  if (state.smoothedLat === null) {
     state.smoothedLat = lat;
     state.smoothedLng = lng;
   } else {
@@ -614,7 +606,7 @@ function processLocationFix(lat, lng, accuracy, isSimulated) {
 
   // Update GPS badge
   const badge = $("hud-gps-badge");
-  $("gps-acc-text").textContent = isSimulated ? "TEST ±4m" : `±${state.accuracy}m`;
+  $("gps-acc-text").textContent = `±${state.accuracy}m`;
   badge.className = `pill pill-gps ${acc <= 15 ? "ok" : acc <= 35 ? "warn" : "bad"}`;
 
   // Accuracy circle on map (marker in _norotatePane -> ZERO glitch with leaflet-rotate!)
@@ -648,7 +640,7 @@ function processLocationFix(lat, lng, accuracy, isSimulated) {
     const dist = haversineMeters(state.lastStepLat, state.lastStepLng, state.smoothedLat, state.smoothedLng);
     const dt = Math.max(0.5, (now - state.lastStepAt) / 1000);
     const speed = dist / dt;
-    const minMove = isSimulated ? 1.5 : Math.max(3.0, acc * 0.45);
+    const minMove = Math.max(3.0, acc * 0.45);
     const maxSpeed = isBike ? 22.0 : 11.5;
     const metersPerPt = isBike ? 3.0 : 0.75;
 
@@ -1317,6 +1309,9 @@ function renderDrawerContent(force = false) {
         ) {
           actions += `<button class="btn btn-accent btn-sm" ${gs.self.points >= 50 ? "" : "disabled"} onclick="giftPoints('${p.id}', 50)">🎁 +50 pt</button>`;
         }
+        if (gs.self.is_host && gs.room.phase !== "lobby") {
+          actions += `<button class="btn btn-secondary btn-sm" onclick="resetPlayerPoints('${p.id}', '${escapeHtml(p.name).replace(/'/g, "")}')">🔄 0 pt</button>`;
+        }
         if (
           (gs.room.phase === "playing" || gs.room.phase === "hiding") &&
           p.role === "hider" &&
@@ -1400,15 +1395,17 @@ function renderDrawerContent(force = false) {
           onchange="updateSetting('ping_interval_sec', this.value)" />
       </div>
 
-      <div class="card card-row">
-        <div>
-          <strong>🧪 Modalità Test GPS (PC)</strong>
-          <p class="muted">Clicca sulla mappa per simulare gli spostamenti.</p>
-        </div>
-        <button class="btn ${state.testMode ? "btn-accent" : "btn-secondary"} btn-sm" onclick="toggleTestMode()">
-          ${state.testMode ? "Attiva" : "Disattiva"}
-        </button>
-      </div>
+      ${
+        gs.self.is_host
+          ? `<div class="card card-row">
+              <div>
+                <strong>🔄 Reset Punti (tutti)</strong>
+                <p class="muted">Azzera subito i punti di tutti i giocatori nella stanza.</p>
+              </div>
+              <button class="btn btn-danger btn-sm" onclick="resetAllPoints()">Reset</button>
+            </div>`
+          : ""
+      }
 
       <div class="card setting-row">
         <label>🚶 / 🚲 Modalità Movimento</label>
@@ -1632,10 +1629,16 @@ window.centerZoneOnMe = () => {
   state.map.setView([state.smoothedLat, state.smoothedLng], 16);
 };
 
-window.toggleTestMode = () => {
-  state.testMode = !state.testMode;
-  showToast(state.testMode ? "🧪 Modalità Test attiva: clicca sulla mappa!" : "📍 GPS Reale riattivato");
-  renderDrawerContent(true);
+window.resetAllPoints = () => {
+  if (!confirm("Vuoi azzerare i punti di TUTTI i giocatori?")) return;
+  sendWS({ action: "reset_points" });
+  showToast("🔄 Punti di tutti azzerati!");
+};
+
+window.resetPlayerPoints = (targetId, targetName) => {
+  if (!confirm(`Vuoi azzerare i punti di ${targetName}?`)) return;
+  sendWS({ action: "reset_points", target_id: targetId });
+  showToast(`🔄 Punti di ${targetName} azzerati!`);
 };
 
 // Replay Trails on End Game
