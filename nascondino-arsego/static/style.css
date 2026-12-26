@@ -243,19 +243,6 @@ input:focus {
   height: 100%;
   z-index: 1;
   background: #0f172a;
-  touch-action: none;
-  -webkit-user-select: none;
-  user-select: none;
-  cursor: grab;
-}
-
-#map:active {
-  cursor: grabbing;
-}
-
-.leaflet-container {
-  touch-action: none !important;
-  -ms-touch-action: none !important;
 }
 
 /* TOP HUD */

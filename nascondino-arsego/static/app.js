@@ -171,9 +171,11 @@ $("btn-join-room").addEventListener("click", () => {
 function enterGameScreen() {
   $("auth-screen").classList.remove("active");
   $("game-screen").classList.add("active");
-  initMap();
-  startGPS();
-  requestWakeLock();
+  requestAnimationFrame(() => {
+    initMap();
+    startGPS();
+    requestWakeLock();
+  });
 }
 
 async function requestWakeLock() {
@@ -196,18 +198,17 @@ function initMap() {
     scrollWheelZoom: true,
     doubleClickZoom: true,
     boxZoom: true,
-    tap: false,
     bounceAtZoomLimits: false,
   }).setView(ARSEGO_COORDS, 16);
 
   map.dragging.enable();
   map.touchZoom.enable();
 
-  // Ensure Leaflet recalculates container size properly on mobile/resize
+  // Ensure Leaflet recalculates container size properly on iOS Safari
   setTimeout(() => {
     map.invalidateSize();
     map.dragging.enable();
-  }, 200);
+  }, 250);
   window.addEventListener("resize", () => map.invalidateSize());
 
   state.osmLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
