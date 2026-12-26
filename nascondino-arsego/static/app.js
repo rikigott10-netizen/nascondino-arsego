@@ -24,6 +24,8 @@ const state = {
   zoneCenterMarker: null,
   playerMarkers: {},
   decoyMarkers: {},
+  trailLayers: [],
+  showingTrails: false,
   dropMarker: null,
   selfAccuracyCircle: null,
 
@@ -522,11 +524,42 @@ function renderGameState() {
   if (self.ghost_remaining > 0) effects.push(`👻 Oscurato: ${self.ghost_remaining}s`);
   if (self.revealed_remaining > 0) effects.push(`🎯 Sei Rivelato: ${self.revealed_remaining}s`);
   if (self.radar_remaining > 0) effects.push(`📡 Radar Attivo: ${self.radar_remaining}s`);
+  if (self.turbo_remaining > 0) effects.push(`⚡ Turbo x2: ${self.turbo_remaining}s`);
   if (effects.length) {
     effBar.innerHTML = effects.map((e) => `<span class="effect-pill">${e}</span>`).join("");
     effBar.classList.remove("hidden");
   } else {
     effBar.classList.add("hidden");
+  }
+
+  // Safe zone compass (shows direction + distance when near edge or outside)
+  const compassEl = $("safe-compass");
+  if (compassEl && room.phase === "playing" && state.smoothedLat !== null && !self.caught) {
+    const distToCenter = haversineMeters(
+      state.smoothedLat,
+      state.smoothedLng,
+      room.settings.center_lat,
+      room.settings.center_lng
+    );
+    if (distToCenter > room.current_radius * 0.78) {
+      const dir = bearingText(
+        state.smoothedLat,
+        state.smoothedLng,
+        room.settings.center_lat,
+        room.settings.center_lng
+      );
+      const arrowMap = { N: "⬆️", NE: "↗️", E: "➡️", SE: "↘️", S: "⬇️", SW: "↙️", W: "⬅️", NW: "↖️" };
+      const distOut = Math.round(Math.max(0, distToCenter - room.current_radius));
+      const label = self.out_of_zone
+        ? `${arrowMap[dir] || "🧭"} Rientra nella safe: ${distOut}m (${dir})`
+        : `${arrowMap[dir] || "🧭"} Centro safe: ${Math.round(distToCenter)}m (${dir})`;
+      compassEl.textContent = label;
+      compassEl.classList.remove("hidden");
+    } else {
+      compassEl.classList.add("hidden");
+    }
+  } else if (compassEl) {
+    compassEl.classList.add("hidden");
   }
 
   // Lobby bar
@@ -570,8 +603,18 @@ function renderGameState() {
     }
     if (self.is_host) $("btn-back-lobby").classList.remove("hidden");
     else $("btn-back-lobby").classList.add("hidden");
+    const trailBtn = $("btn-toggle-trails");
+    if (trailBtn) {
+      if (room.trails && room.trails.length) {
+        trailBtn.classList.remove("hidden");
+        trailBtn.textContent = state.showingTrails ? "🙈 Nascondi Percorsi" : "🎬 Vedi Percorsi";
+      } else {
+        trailBtn.classList.add("hidden");
+      }
+    }
   } else {
     $("end-banner").classList.add("hidden");
+    if (state.showingTrails) clearReplayTrails();
   }
 
   // Detect new room events for sound + vibration alerts
@@ -887,6 +930,8 @@ function renderDrawerContent(force = false) {
       const btnLabel =
         ab.cooldown_remaining > 0
           ? `Ricarica ${ab.cooldown_remaining}s`
+          : ab.cost === 0
+          ? "GRATIS"
           : `${ab.cost} pt`;
       html += `
         <div class="card">
@@ -1179,3 +1224,44 @@ window.toggleTestMode = () => {
   showToast(state.testMode ? "🧪 Modalità Test attiva: clicca sulla mappa!" : "📍 GPS Reale riattivato");
   renderDrawerContent(true);
 };
+
+// Replay Trails on End Game
+const TRAIL_COLORS = ["#10b981", "#3b82f6", "#f59e0b", "#a855f7", "#ec4899", "#06b6d4", "#ef4444"];
+
+function clearReplayTrails() {
+  for (const layer of state.trailLayers) {
+    state.map?.removeLayer(layer);
+  }
+  state.trailLayers = [];
+  state.showingTrails = false;
+}
+
+const trailsBtn = $("btn-toggle-trails");
+if (trailsBtn) {
+  trailsBtn.addEventListener("click", () => {
+    const gs = state.gameState;
+    if (!gs || !gs.room.trails || !gs.room.trails.length || !state.map) return;
+    if (state.showingTrails) {
+      clearReplayTrails();
+      trailsBtn.textContent = "🎬 Vedi Percorsi";
+      $("end-banner").classList.remove("hidden");
+      return;
+    }
+    clearReplayTrails();
+    const bounds = [];
+    gs.room.trails.forEach((tr, idx) => {
+      const color = tr.role === "seeker" ? "#ef4444" : TRAIL_COLORS[idx % TRAIL_COLORS.length];
+      const poly = L.polyline(tr.points, { color, weight: 4, opacity: 0.9 }).addTo(state.map);
+      poly.bindTooltip(tr.name, { permanent: false });
+      state.trailLayers.push(poly);
+      tr.points.forEach((pt) => bounds.push(pt));
+    });
+    if (bounds.length) {
+      state.map.fitBounds(bounds, { padding: [50, 50] });
+    }
+    state.showingTrails = true;
+    // Minimize banner so player can inspect the full map replay
+    $("end-banner").classList.add("hidden");
+    showToast("🎬 Percorsi di tutti disegnati sulla mappa!");
+  });
+}

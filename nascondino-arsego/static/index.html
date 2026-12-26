@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=9" />
+  <link rel="stylesheet" href="/static/style.css?v=10" />
 </head>
 <body>
   <!-- HOME / JOIN SCREEN -->
@@ -91,6 +91,8 @@
         🚨 SEI FUORI DALLA SAFE ZONE! I cercatori vedono la tua posizione esatta!
       </div>
 
+      <div id="safe-compass" class="effect-pill hidden" style="align-self:center;background:rgba(15,23,42,0.92);border-color:#60a5fa;"></div>
+
       <div id="active-effects-bar" class="effects-bar hidden"></div>
     </header>
 
@@ -121,7 +123,10 @@
       <h2 id="end-title">Fine Partita!</h2>
       <p id="end-reason"></p>
       <div id="end-stats" class="hidden" style="text-align:left;margin-bottom:14px;max-height:220px;overflow-y:auto;"></div>
-      <button id="btn-back-lobby" class="btn btn-primary hidden">🔄 Torna in Lobby</button>
+      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+        <button id="btn-toggle-trails" class="btn btn-secondary hidden">🎬 Vedi Percorsi</button>
+        <button id="btn-back-lobby" class="btn btn-primary hidden">🔄 Torna in Lobby</button>
+      </div>
     </div>
 
     <!-- Slide-up Drawers -->
@@ -172,6 +177,6 @@
   <div id="toast" class="toast hidden"></div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>
