@@ -52,6 +52,7 @@ const state = {
   selfAccRadius: 0,
   selfHeadingMarker: null,
   headingDeg: null,
+  hasAbsoluteHeading: false,
   compassStarted: false,
   compassNeedsIosPrompt: false,
 
@@ -63,10 +64,6 @@ const state = {
   smoothedLng: null,
   accuracy: null,
   lastGoodFixAt: 0,
-  lastStepLat: null,
-  lastStepLng: null,
-  lastStepAt: 0,
-  pendingSteps: 0,
   lastSentAt: 0,
   wakeLock: null,
 };
@@ -232,10 +229,10 @@ function playTone(freqs, duration = 0.14, type = "sine", vol = 0.18) {
     if (!ctx) return;
     let start = ctx.currentTime;
     for (const f of freqs) {
-      if (ctx && ctx.state === "suspended") {
-      ctx.resume().catch(() => {});
-    }
-    const osc = ctx.createOscillator();
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+      const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = type;
       osc.frequency.setValueAtTime(f, start);
@@ -345,11 +342,9 @@ function connectWS(onOpenCallback) {
     if (data.type === "error") {
       if (data.message && data.message.includes("non trovata")) {
         const wasInRoom = $("game-screen").classList.contains("active");
-        state.roomCode = null;
-        safeStorageRemove(localStorage, "na_room_code");
-        safeStorageRemove(sessionStorage, "na_room_code");
-        if (state.autoRejoining) {
-          state.autoRejoining = false;
+        const wasAutoRejoining = state.autoRejoining;
+        resetRoomUIState(true);
+        if (wasAutoRejoining) {
           $("room-code-input").value = "";
         }
         $("game-screen").classList.remove("active");
@@ -358,17 +353,30 @@ function connectWS(onOpenCallback) {
           showAuthError(data.message);
         }
       } else {
-        showAuthError(data.message);
+        if ($("auth-screen").classList.contains("active")) {
+          showAuthError(data.message);
+        }
         showToast(data.message);
+      }
+    } else if (data.type === "left") {
+      if ($("game-screen").classList.contains("active")) {
+        resetRoomUIState(true);
+        $("game-screen").classList.remove("active");
+        $("auth-screen").classList.add("active");
       }
     } else if (data.type === "toast") {
       showToast(data.message);
     } else if (data.type === "siren") {
       playSirenBlast(data.from_name, data.duration || 4);
     } else if (data.type === "joined") {
+      const isNewRoom = state.roomCode !== data.room_code;
       state.autoRejoining = false;
+      if (isNewRoom) {
+        resetRoomUIState(false);
+      }
       state.roomCode = data.room_code;
       state.playerId = data.player_id;
+      $("auth-error").classList.add("hidden");
       safeStorageSet(localStorage, "na_player_id", data.player_id);
       safeStorageSet(localStorage, "na_room_code", data.room_code);
       safeStorageSet(sessionStorage, "na_room_code", data.room_code);
@@ -416,6 +424,80 @@ function showAuthError(msg) {
   box.textContent = msg;
   box.classList.remove("hidden");
 }
+
+function resetRoomUIState(leavingFully) {
+  state.gameState = null;
+  state.lastZoneCenterKey = null;
+  state.lastTimerSig = "";
+  state.seenEventIds.clear();
+  state.eventsInitialized = false;
+  state.renderedTab = null;
+  state.renderedSettingsKey = null;
+  state.lastDrawerHtml = "";
+  state.activeTab = "map";
+  state.nearestSeekerDist = Infinity;
+  $("drawer").classList.add("hidden");
+  $("end-banner").classList.add("hidden");
+  $("btn-show-end-banner")?.classList.add("hidden");
+  $("pocket-overlay")?.classList.add("hidden");
+  $("target-modal")?.classList.add("hidden");
+  $("fog-overlay")?.classList.add("hidden");
+  $("pause-banner")?.classList.add("hidden");
+  $("out-of-zone-banner")?.classList.add("hidden");
+  $("safe-compass")?.classList.add("hidden");
+  $("proximity-alert")?.classList.add("hidden");
+  $("active-effects-bar")?.classList.add("hidden");
+  document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
+  document.querySelector('.nav-btn[data-tab="map"]')?.classList.add("active");
+  clearReplayTrails();
+  if (state.map) {
+    for (const dict of [state.playerMarkers, state.decoyMarkers, state.clueMarkers]) {
+      for (const id of Object.keys(dict)) {
+        state.map.removeLayer(dict[id]);
+        delete dict[id];
+      }
+    }
+    if (state.dropMarker) {
+      state.map.removeLayer(state.dropMarker);
+      state.dropMarker = null;
+    }
+    if (state.zoneCenterMarker && state.map.hasLayer(state.zoneCenterMarker)) {
+      state.map.removeLayer(state.zoneCenterMarker);
+    }
+  }
+  if (leavingFully) {
+    state.autoRejoining = false;
+    state.roomCode = null;
+    safeStorageRemove(localStorage, "na_room_code");
+    safeStorageRemove(sessionStorage, "na_room_code");
+    if (state.watchId !== null) {
+      navigator.geolocation?.clearWatch(state.watchId);
+      state.watchId = null;
+    }
+    if (state.wakeLock) {
+      state.wakeLock.release?.().catch(() => {});
+      state.wakeLock = null;
+    }
+  }
+}
+
+function leaveRoom() {
+  const phase = state.gameState?.room?.phase;
+  if (phase === "hiding" || phase === "playing") {
+    if (!confirm("La partita è in corso! Vuoi uscire davvero dalla stanza?")) return;
+  }
+  sendWS({ action: "leave_room" });
+  resetRoomUIState(true);
+  $("room-code-input").value = "";
+  $("auth-error").classList.add("hidden");
+  if (location.search.includes("code=")) {
+    try { history.replaceState(null, "", location.pathname); } catch (_) {}
+  }
+  $("game-screen").classList.remove("active");
+  $("auth-screen").classList.add("active");
+  showToast("👋 Sei uscito dalla stanza.");
+}
+window.leaveRoom = leaveRoom;
 
 // Auth Screen Events
 $("player-name").value = state.playerName;
@@ -501,6 +583,10 @@ function enterGameScreen() {
   $("game-screen").classList.add("active");
   requestAnimationFrame(() => {
     initMap();
+    if (state.gameState) {
+      renderGameState();
+      updateTimers();
+    }
     startGPS();
     requestWakeLock();
   });
@@ -706,12 +792,20 @@ function handleDeviceOrientation(ev) {
   let heading = null;
   if (typeof ev.webkitCompassHeading === "number" && Number.isFinite(ev.webkitCompassHeading)) {
     // iOS Safari true/magnetic compass heading (clockwise from North)
+    if (!state.hasAbsoluteHeading) {
+      state.hasAbsoluteHeading = true;
+      state.headingDeg = null;
+    }
     heading = ev.webkitCompassHeading;
   } else if (typeof ev.alpha === "number" && Number.isFinite(ev.alpha)) {
-    // Android Chrome / Firefox (deviceorientationabsolute preferred)
+    // Android Chrome / Firefox (prefer true North absolute orientation)
     if (ev.type === "deviceorientationabsolute" || ev.absolute === true) {
+      if (!state.hasAbsoluteHeading) {
+        state.hasAbsoluteHeading = true;
+        state.headingDeg = null;
+      }
       heading = (360 - ev.alpha) % 360;
-    } else if (state.headingDeg === null) {
+    } else if (!state.hasAbsoluteHeading && !("ondeviceorientationabsolute" in window)) {
       heading = (360 - ev.alpha) % 360;
     }
   }
@@ -769,12 +863,13 @@ function startGPS() {
       const { latitude, longitude, accuracy, heading, speed } = pos.coords;
       processLocationFix(latitude, longitude, accuracy);
       // Fallback GPS heading while walking if compass hasn't reported yet
-      if (state.headingDeg === null && typeof heading === "number" && Number.isFinite(heading) && (speed || 0) > 0.8) {
+      if (!state.hasAbsoluteHeading && typeof heading === "number" && Number.isFinite(heading) && (speed || 0) > 0.8) {
         applyHeadingSample(heading);
       }
     },
     (err) => {
-      $("gps-acc-text").textContent = "Permesso GPS";
+      const msg = err && err.code === 1 ? "Permesso GPS" : err && err.code === 3 ? "Timeout GPS" : "Segnale GPS...";
+      $("gps-acc-text").textContent = msg;
       $("hud-gps-badge").className = "pill pill-gps bad";
       console.warn("GPS error:", err.message);
     },
@@ -842,40 +937,14 @@ function processLocationFix(lat, lng, accuracy) {
     }
   }
 
-  // Step calculation (anti-jitter + speed check, adapted for Foot vs Bike mode)
-  const isBike = state.gameState?.room?.settings?.movement_mode === "bike";
-  if (state.lastStepLat === null) {
-    state.lastStepLat = state.smoothedLat;
-    state.lastStepLng = state.smoothedLng;
-    state.lastStepAt = now;
-  } else {
-    const dist = haversineMeters(state.lastStepLat, state.lastStepLng, state.smoothedLat, state.smoothedLng);
-    const dt = Math.max(0.5, (now - state.lastStepAt) / 1000);
-    const speed = dist / dt;
-    const minMove = Math.max(3.0, acc * 0.45);
-    const maxSpeed = isBike ? 22.0 : 11.5;
-    const metersPerPt = isBike ? 3.0 : 0.75;
-
-    if (dist >= minMove && speed <= maxSpeed) {
-      const steps = Math.max(1, Math.round(dist / metersPerPt));
-      state.pendingSteps += steps;
-      state.lastStepLat = state.smoothedLat;
-      state.lastStepLng = state.smoothedLng;
-      state.lastStepAt = now;
-    }
-  }
-
-  // Send to server (throttle to every 1.2s max unless steps accumulated)
-  if (now - state.lastSentAt >= 1200 || state.pendingSteps > 0) {
-    const delta = state.pendingSteps;
-    state.pendingSteps = 0;
+  // Send to server (throttled to max once every 1.2s; distance/points are verified server-side)
+  if (now - state.lastSentAt >= 1200) {
     state.lastSentAt = now;
     sendWS({
       action: "update_location",
       lat: state.smoothedLat,
       lng: state.smoothedLng,
       accuracy: state.accuracy,
-      steps_delta: delta,
     });
   }
 }
@@ -883,14 +952,11 @@ function processLocationFix(lat, lng, accuracy) {
 // Heartbeat location sync every 4s
 setInterval(() => {
   if (state.smoothedLat !== null && state.ws && state.ws.readyState === WebSocket.OPEN) {
-    const delta = state.pendingSteps;
-    state.pendingSteps = 0;
     sendWS({
       action: "update_location",
       lat: state.smoothedLat,
       lng: state.smoothedLng,
       accuracy: state.accuracy,
-      steps_delta: delta,
     });
   }
 }, 4000);
@@ -1238,7 +1304,7 @@ function updateMapEntities(room, self, players) {
 
     let dotClass = p.caught ? "caught" : p.role;
     if (isSelf) dotClass += " self";
-    const showOutAlert = p.out_of_zone && p.role === "hider" && !p.caught && !p.is_shielded;
+    const showOutAlert = room.phase === "playing" && p.out_of_zone && p.role === "hider" && !p.caught && !p.is_shielded;
     if (p.is_revealed || showOutAlert) dotClass += " revealed";
 
     let extraLabel = "";
@@ -1506,6 +1572,8 @@ $("btn-toggle-sat").addEventListener("click", () => {
 $("btn-randomize-roles").addEventListener("click", () => sendWS({ action: "randomize_roles" }));
 $("btn-start-game").addEventListener("click", () => sendWS({ action: "start_game" }));
 $("btn-back-lobby").addEventListener("click", () => sendWS({ action: "reset_lobby" }));
+$("btn-leave-lobby-host")?.addEventListener("click", leaveRoom);
+$("btn-leave-lobby-guest")?.addEventListener("click", leaveRoom);
 
 // Bottom Nav & Drawer
 document.querySelectorAll(".nav-btn").forEach((btn) => {
@@ -1535,11 +1603,14 @@ $("btn-close-drawer").addEventListener("click", () => {
 const drawerEl = $("drawer");
 if (drawerEl) {
   let pressSafetyTimer = null;
+  let pressReleaseTimer = null;
   const endPress = () => {
     clearTimeout(pressSafetyTimer);
     pressSafetyTimer = null;
     if (!state.drawerPressed) return;
-    setTimeout(() => {
+    clearTimeout(pressReleaseTimer);
+    pressReleaseTimer = setTimeout(() => {
+      pressReleaseTimer = null;
       state.drawerPressed = false;
       if (state.drawerNeedsRefresh && state.activeTab !== "map") {
         state.drawerNeedsRefresh = false;
@@ -1548,6 +1619,8 @@ if (drawerEl) {
     }, 120);
   };
   const startPress = () => {
+    clearTimeout(pressReleaseTimer);
+    pressReleaseTimer = null;
     state.drawerPressed = true;
     clearTimeout(pressSafetyTimer);
     // Safety auto-release so drawer updates can NEVER stay stuck on quirky Android browsers
@@ -1575,7 +1648,8 @@ function renderDrawerContent(force = false) {
 
   // Never wipe the settings form while the user is typing or viewing search results
   if (state.activeTab === "settings") {
-    const key = `${gs.room.phase}-${gs.self.is_host}-${gs.room.paused}-${gs.room.settings.movement_mode}`;
+    const s = gs.room.settings;
+    const key = `${gs.room.phase}-${gs.self.is_host}-${gs.room.paused}-${s.movement_mode}-${s.initial_radius}-${s.min_radius}-${s.enable_flash_quests}-${s.enable_quick_chat}-${s.enable_drops}`;
     const alreadyBuilt = state.renderedTab === "settings" && state.renderedSettingsKey === key && $("place-search-input");
     if (!force && alreadyBuilt) {
       return;
@@ -1866,6 +1940,14 @@ function renderDrawerContent(force = false) {
         </div>`
         )
         .join("")}
+
+      <div class="card card-row" style="margin-top:6px;">
+        <div>
+          <strong>🚪 Esci dalla Stanza</strong>
+          <p class="muted">Torna subito alla schermata iniziale per creare o unirti a un'altra partita.</p>
+        </div>
+        <button class="btn btn-danger btn-sm" onclick="leaveRoom()">Esci</button>
+      </div>
     `;
   } else if (state.activeTab === "events") {
     title.textContent = "📜 Cronologia Eventi";
@@ -1966,9 +2048,6 @@ window.setMovementMode = (mode) => {
     payload.initial_radius = 350;
   }
   sendWS(payload);
-  setTimeout(() => {
-    if (state.activeTab === "settings") renderDrawerContent(true);
-  }, 250);
 };
 
 // Proximity Heartbeat Loop (speeds up as a seeker gets within 45m)
@@ -1990,20 +2069,22 @@ window.catchPlayer = (targetId) => {
 };
 
 window.updateSetting = (key, value) => {
-  sendWS({ action: "update_settings", [key]: Number(value) });
-  if (key === "initial_radius" || key === "min_radius") {
+  const numVal = Number(value);
+  const s = state.gameState?.room?.settings;
+  sendWS({ action: "update_settings", [key]: numVal });
+  if (
+    s &&
+    ((key === "min_radius" && numVal > s.initial_radius) ||
+      (key === "initial_radius" && numVal < s.min_radius))
+  ) {
     setTimeout(() => {
       if (state.activeTab === "settings") renderDrawerContent(true);
-    }, 250);
+    }, 350);
   }
 };
 
 window.toggleBoolSetting = (key, value) => {
   sendWS({ action: "update_settings", [key]: Boolean(value) });
-  // Force redraw of settings tab so toggle flips immediately after server ack
-  setTimeout(() => {
-    if (state.activeTab === "settings") renderDrawerContent(true);
-  }, 250);
 };
 
 window.sendQuickMsg = (text) => {

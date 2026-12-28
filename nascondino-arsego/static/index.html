@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=37" />
+  <link rel="stylesheet" href="/static/style.css?v=39" />
 </head>
 <body>
   <!-- HOME / JOIN SCREEN -->
@@ -127,10 +127,14 @@
         <div class="lobby-actions">
           <button id="btn-randomize-roles" class="btn btn-secondary btn-sm">🎲 Sorteggia Cercatore</button>
           <button id="btn-start-game" class="btn btn-primary btn-sm">🚀 Avvia Partita</button>
+          <button id="btn-leave-lobby-host" class="btn btn-danger btn-sm">🚪 Esci</button>
         </div>
       </div>
       <div id="lobby-guest-msg" class="hidden">
-        ⏳ In attesa che l'host avvii la partita...
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span>⏳ In attesa che l'host avvii la partita...</span>
+          <button id="btn-leave-lobby-guest" class="btn btn-danger btn-sm" style="flex-shrink:0;">🚪 Esci</button>
+        </div>
       </div>
     </div>
 
@@ -213,6 +217,6 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate.js" crossorigin=""></script>
-  <script src="/static/app.js?v=37"></script>
+  <script src="/static/app.js?v=39"></script>
 </body>
 </html>
