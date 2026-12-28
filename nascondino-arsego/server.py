@@ -151,6 +151,7 @@ class Player:
     lng: Optional[float] = None
     accuracy: Optional[float] = None
     last_pos_at: float = 0.0
+    last_msg_at: float = 0.0
     # Last position visible to seekers during periodic ping
     ping_lat: Optional[float] = None
     ping_lng: Optional[float] = None
@@ -767,6 +768,31 @@ async def game_loop():
                                 room.add_event(f"⚡ SFIDA LAMPO: percorri {target_steps}m reali in 60s (+80 pt)!", "quest")
                                 changed = True
 
+                        # Expire active effects, clues, and cooldowns promptly (no stuck "0s" / fog overlays!)
+                        if room.fog_until > 0 and now >= room.fog_until:
+                            room.fog_until = 0.0
+                            changed = True
+                        if room.clues:
+                            kept_clues = [c for c in room.clues if c["expires_at"] > now]
+                            if len(kept_clues) != len(room.clues):
+                                room.clues = kept_clues
+                                changed = True
+                        for p in room.players.values():
+                            for attr in ("ghost_until", "revealed_until", "radar_until", "turbo_until", "zone_shield_until"):
+                                val = getattr(p, attr)
+                                if val > 0 and now >= val:
+                                    setattr(p, attr, 0.0)
+                                    changed = True
+                            if p.decoy_until > 0 and now >= p.decoy_until:
+                                p.decoy_until = 0.0
+                                p.decoy_lat = None
+                                p.decoy_lng = None
+                                changed = True
+                            for k in list(p.cooldowns.keys()):
+                                if now >= p.cooldowns[k]:
+                                    del p.cooldowns[k]
+                                    changed = True
+
                 if changed:
                     await broadcast_room(room)
             except Exception:
@@ -1143,13 +1169,14 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                             current_room.next_drop_at = now + 150
                             current_room.add_event(f"💰 {current_player.name} ha preso la Cassa Punti (+{reward} pt)!", "quest")
 
-                    # Record trail breadcrumb during hiding/playing (max 120 points, >= 8m apart)
+                    # Record trail breadcrumb during hiding/playing (max 120 points)
+                    trail_step = 20.0 if current_room.settings.movement_mode == "bike" else 8.0
                     if current_room.phase in ("hiding", "playing") and len(current_player.trail) < 120:
                         if not current_player.trail:
                             current_player.trail.append([round(current_player.lat, 6), round(current_player.lng, 6)])
                         else:
                             last_pt = current_player.trail[-1]
-                            if haversine_m(last_pt[0], last_pt[1], current_player.lat, current_player.lng) >= 8.0:
+                            if haversine_m(last_pt[0], last_pt[1], current_player.lat, current_player.lng) >= trail_step:
                                 current_player.trail.append([round(current_player.lat, 6), round(current_player.lng, 6)])
 
                     # Server-verified anti-drift GPS real meters & points (1 pt every 50m)
@@ -1181,7 +1208,10 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                                     for a in current_player.recent_anchors
                                 )
 
-                                if move_m >= min_move and not near_recent and 0.6 <= speed <= max_speed:
+                                if move_m < 5.0:
+                                    # Keep anchor_at fresh while stationary so sprinting after hiding isn't rejected!
+                                    current_player.anchor_at = now
+                                elif move_m >= min_move and not near_recent and 0.35 <= speed <= max_speed:
                                     # Cap per update to prevent GPS jump spikes
                                     capped_m = int(min(round(move_m), 45))
                                     current_player.anchor_lat = current_player.lat
@@ -1394,9 +1424,13 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 elif action == "send_quick_msg" and current_room and current_player:
                     if not current_room.settings.enable_quick_chat:
                         continue
+                    now = time.time()
+                    if (now - current_player.last_msg_at) < 1.5:
+                        continue
                     text = (data.get("text") or "").strip()
                     if text not in QUICK_MESSAGES:
                         continue
+                    current_player.last_msg_at = now
                     current_room.add_event(f"💬 {current_player.name}: {text}", "info")
                     await broadcast_room(current_room)
 
