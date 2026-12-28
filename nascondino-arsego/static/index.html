@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=43" />
+  <link rel="stylesheet" href="/static/style.css?v=45" />
 </head>
 <body>
   <!-- HOME / JOIN SCREEN -->
@@ -63,10 +63,10 @@
     <!-- Top HUD -->
     <header class="top-hud">
       <div class="hud-row">
-        <button id="btn-copy-code" class="pill pill-code" title="Copia codice stanza">
+        <button id="btn-copy-code" class="pill pill-code" title="Apri QR Code e link d'invito">
           <span class="code-label">CODICE</span>
           <strong id="hud-room-code">------</strong>
-          <span class="copy-ico">📋</span>
+          <span class="copy-ico">📲</span>
         </button>
 
         <div id="hud-role-badge" class="pill pill-role hider">Nascondino</div>
@@ -217,11 +217,27 @@
     </div>
   </div>
 
+  <!-- QR Invite Modal -->
+  <div id="invite-modal" class="modal hidden">
+    <div class="modal-card" style="text-align:center;">
+      <h3>📲 Invita Amici</h3>
+      <div style="font-size:1.55rem;font-weight:800;letter-spacing:0.14em;color:#60a5fa;" id="invite-modal-code">------</div>
+      <div id="invite-qr-container" class="qr-box"></div>
+      <p class="muted">Inquadra il QR Code per entrare subito nella stanza!</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+        <button id="btn-modal-copy-link" class="btn btn-primary btn-sm" style="flex:1;">📋 Copia Link</button>
+        <button id="btn-modal-share-link" class="btn btn-accent btn-sm" style="flex:1;">📤 Condividi</button>
+      </div>
+      <button id="btn-close-invite" class="btn btn-secondary">Chiudi</button>
+    </div>
+  </div>
+
   <!-- Toast Notification -->
   <div id="toast" class="toast hidden"></div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate.js" crossorigin=""></script>
-  <script src="/static/app.js?v=43"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" crossorigin=""></script>
+  <script src="/static/app.js?v=45"></script>
 </body>
 </html>

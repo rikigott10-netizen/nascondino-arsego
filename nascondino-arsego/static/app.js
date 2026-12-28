@@ -447,6 +447,7 @@ function resetRoomUIState(leavingFully) {
   $("btn-show-end-banner")?.classList.add("hidden");
   $("pocket-overlay")?.classList.add("hidden");
   $("target-modal")?.classList.add("hidden");
+  $("invite-modal")?.classList.add("hidden");
   $("fog-overlay")?.classList.add("hidden");
   $("pause-banner")?.classList.add("hidden");
   $("out-of-zone-banner")?.classList.add("hidden");
@@ -805,13 +806,10 @@ function computeHeadingFromEuler(alphaDeg, betaDeg, gammaDeg, screenAngleDeg) {
   return ((Math.atan2(hx, hy) * 180) / Math.PI + 360) % 360;
 }
 
-function scheduleHeadingConePaint() {
-  if (state.headingRafPending) return;
-  state.headingRafPending = true;
-  requestAnimationFrame(() => {
-    state.headingRafPending = false;
-    updateHeadingCone(false);
-  });
+function formatStaleAge(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  if (s < 60) return `${s}s fa`;
+  return `${Math.floor(s / 60)}m fa`;
 }
 
 function applyHeadingSample(rawDeg, fromCompass = false) {
@@ -833,6 +831,15 @@ function applyHeadingSample(rawDeg, fromCompass = false) {
     state.headingDeg = ((state.headingDeg + diff * 0.45) % 360 + 360) % 360;
   }
   scheduleHeadingConePaint();
+}
+
+function scheduleHeadingConePaint() {
+  if (state.headingRafPending) return;
+  state.headingRafPending = true;
+  requestAnimationFrame(() => {
+    state.headingRafPending = false;
+    updateHeadingCone(false);
+  });
 }
 
 function updateHeadingCone(moveMarker = false) {
@@ -1377,16 +1384,27 @@ function updateTimers() {
     }
   }
 
-  // Smooth 1-by-1 second tick on every pinged marker label (e.g. "Riccardo (12s fa -> 13s fa -> 14s fa)")
+  // Smooth 1-by-1 second tick on pinged & offline/stale marker labels
   if (gs.players) {
     for (const p of gs.players) {
+      const marker = state.playerMarkers[p.id];
+      const el = marker ? marker.getElement() : null;
+      const lbl = el ? el.querySelector(".marker-label") : null;
+      if (!lbl) continue;
       if (p.pos_mode === "ping" && p.ping_at) {
-        const marker = state.playerMarkers[p.id];
-        const el = marker ? marker.getElement() : null;
-        const lbl = el ? el.querySelector(".marker-label") : null;
-        if (lbl) {
-          const age = Math.max(0, Math.floor(estNow - p.ping_at));
-          const nextText = `${p.name} (${age}s fa)`;
+        const age = Math.max(0, Math.floor(estNow - p.ping_at));
+        const offFlag = !p.connected ? " ⚠️" : "";
+        const nextText = `${p.name} (${age}s fa)${offFlag}`;
+        if (lbl.textContent !== nextText) lbl.textContent = nextText;
+      } else if (p.id !== gs.self?.id && p.pos_mode === "live" && p.last_pos_at) {
+        const staleSec = Math.max(0, Math.floor(estNow - p.last_pos_at));
+        const isStale = !p.connected || (!room.paused && staleSec >= 45);
+        if (isStale) {
+          el.classList.add("offline-stale");
+          const suffix = !p.connected ? " ⚠️ Off" : ` ⚠️ (${formatStaleAge(staleSec)})`;
+          const showOutAlert = room.phase === "playing" && p.out_of_zone && p.role === "hider" && !p.caught && !p.is_shielded;
+          const baseExtra = showOutAlert ? " ⚠️FUORI" : p.is_revealed ? " 🎯" : "";
+          const nextText = `${p.name}${baseExtra}${suffix}`;
           if (lbl.textContent !== nextText) lbl.textContent = nextText;
         }
       }
@@ -1426,6 +1444,7 @@ function updateMapEntities(room, self, players) {
     state.map.removeLayer(state.zoneCenterMarker);
   }
 
+  const estNow = room.paused && room.paused_at ? room.paused_at : Date.now() / 1000 + state.serverOffset;
   const seenIds = new Set();
   for (const p of players) {
     if (p.lat === null || p.lng === null) continue;
@@ -1437,22 +1456,26 @@ function updateMapEntities(room, self, players) {
     const showOutAlert = room.phase === "playing" && p.out_of_zone && p.role === "hider" && !p.caught && !p.is_shielded;
     if (p.is_revealed || showOutAlert) dotClass += " revealed";
 
+    const staleSec = p.last_pos_at ? Math.max(0, Math.floor(estNow - p.last_pos_at)) : 0;
+    const isOfflineStale = !isSelf && (!p.connected || (!room.paused && p.last_pos_at && staleSec >= 45));
+
     let extraLabel = "";
     if (p.pos_mode === "ping" && (p.ping_at || p.ping_age !== null)) {
-      const estNow = room.paused && room.paused_at ? room.paused_at : Date.now() / 1000 + state.serverOffset;
       const age = p.ping_at ? Math.max(0, Math.floor(estNow - p.ping_at)) : p.ping_age;
-      extraLabel = ` (${age}s fa)`;
-    } else if (showOutAlert) {
-      extraLabel = " ⚠️FUORI";
-    } else if (p.is_revealed) {
-      extraLabel = " 🎯";
+      extraLabel = ` (${age}s fa)${!p.connected ? " ⚠️" : ""}`;
+    } else {
+      if (showOutAlert) extraLabel = " ⚠️FUORI";
+      else if (p.is_revealed) extraLabel = " 🎯";
+      if (isOfflineStale) {
+        extraLabel += !p.connected ? " ⚠️ Off" : ` ⚠️ (${formatStaleAge(staleSec)})`;
+      }
     }
 
     const customStyle = p.color && !p.caught && !p.is_revealed && !showOutAlert ? `style="background:${p.color};"` : "";
     const avatarClass = p.avatar ? " has-avatar" : "";
     const avatarHtml = p.avatar ? escapeHtml(p.avatar) : "";
     const icon = L.divIcon({
-      className: "player-marker",
+      className: isOfflineStale ? "player-marker offline-stale" : "player-marker",
       html: `<div class="marker-dot ${dotClass}${avatarClass}" ${customStyle}>${avatarHtml}</div><div class="marker-label">${escapeHtml(p.name)}${extraLabel}</div>`,
       iconSize: [100, 40],
       iconAnchor: [50, p.avatar ? 13 : 9],
@@ -1561,24 +1584,73 @@ function escapeJsAttr(str) {
   return escapeHtml(String(str).replace(/\\/g, "").replace(/'/g, "").replace(/[\r\n]/g, " "));
 }
 
-// Top & Map Buttons
-$("btn-copy-code").addEventListener("click", async () => {
+// Top & Map Buttons — open QR invite modal WITHOUT auto-copying link
+function getCurrentInviteInfo() {
   const code = $("hud-room-code").textContent;
-  const inviteUrl = `${location.origin}/?code=${encodeURIComponent(code)}`;
+  return { code, url: `${location.origin}/?code=${encodeURIComponent(code)}` };
+}
+
+function copyInviteLink() {
+  const { code, url } = getCurrentInviteInfo();
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url).catch(() => {});
+  } else {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = url;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    } catch (_) {}
+  }
+  showToast(`📋 Link d'invito copiato! (${code})`);
+}
+
+$("btn-copy-code").addEventListener("click", () => {
+  const { code, url } = getCurrentInviteInfo();
+  if (!code || code === "------") return;
+  $("invite-modal-code").textContent = code;
+  const qrBox = $("invite-qr-container");
+  if (qrBox) {
+    if (typeof window.qrcode === "function") {
+      try {
+        const qr = window.qrcode(0, "M");
+        qr.addData(url);
+        qr.make();
+        qrBox.innerHTML = qr.createSvgTag({ cellSize: 6, margin: 0, scalable: true });
+      } catch (_) {
+        qrBox.innerHTML = `<div style="color:#111;padding:12px;font-weight:700;">Codice: ${escapeHtml(code)}</div>`;
+      }
+    } else {
+      qrBox.innerHTML = `<div style="color:#111;padding:12px;font-weight:700;">QR non disponibile — usa Copia Link</div>`;
+    }
+  }
+  $("invite-modal").classList.remove("hidden");
+});
+
+$("btn-modal-copy-link")?.addEventListener("click", copyInviteLink);
+$("btn-modal-share-link")?.addEventListener("click", async () => {
+  const { code, url } = getCurrentInviteInfo();
   if (navigator.share) {
     try {
       await navigator.share({
         title: "Nascondino Arsego",
         text: `Entra nella mia partita di Nascondino Arsego! Codice: ${code}`,
-        url: inviteUrl,
+        url,
       });
       return;
     } catch (_) {
-      // User cancelled or share failed -> fallback to copy
+      return;
     }
   }
-  navigator.clipboard?.writeText(inviteUrl).catch(() => {});
-  showToast(`Link d'invito copiato! (${code})`);
+  copyInviteLink();
+});
+$("btn-close-invite")?.addEventListener("click", () => $("invite-modal").classList.add("hidden"));
+$("invite-modal")?.addEventListener("click", (e) => {
+  if (e.target === $("invite-modal")) $("invite-modal").classList.add("hidden");
 });
 
 const pocketBtn = $("btn-pocket-mode");
@@ -1952,11 +2024,18 @@ function renderDrawerContent(force = false) {
         ) {
           actions += `<button class="btn btn-danger btn-sm" ${gs.room.paused ? "disabled" : ""} onclick="catchPlayer('${p.id}')">Catturato!</button>`;
         }
+        const estNow = gs.room.paused && gs.room.paused_at ? gs.room.paused_at : Date.now() / 1000 + state.serverOffset;
+        const staleSec = p.last_pos_at ? Math.max(0, Math.floor(estNow - p.last_pos_at)) : 0;
+        const signalNote = !p.connected
+          ? "• Disconnesso"
+          : p.id !== gs.self.id && !gs.room.paused && p.last_pos_at && staleSec >= 45
+          ? `• ⚠️ Segnale perso (${formatStaleAge(staleSec)})`
+          : "";
         return `
           <div class="card card-row">
             <div>
               <strong>${p.avatar ? `${escapeHtml(p.avatar)} ` : ""}${escapeHtml(p.name)} ${p.is_host ? "👑" : ""}</strong>
-              <div class="muted">${badge} ${p.connected ? "" : "• Disconnesso"}</div>
+              <div class="muted">${badge} ${signalNote}</div>
             </div>
             <div style="display:flex;gap:6px;">${actions}</div>
           </div>`;

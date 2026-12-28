@@ -311,6 +311,31 @@ input:focus {
   pointer-events: none !important;
 }
 
+.player-marker.offline-stale {
+  opacity: 0.52;
+  filter: grayscale(0.45);
+}
+
+.qr-box {
+  background: #ffffff;
+  border-radius: 14px;
+  padding: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 4px auto;
+  width: fit-content;
+  max-width: 100%;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+.qr-box svg {
+  display: block;
+  width: 210px;
+  height: 210px;
+  max-width: 100%;
+}
+
 /* TOP HUD */
 .top-hud {
   position: absolute;
