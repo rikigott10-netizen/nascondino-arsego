@@ -554,9 +554,10 @@ async def broadcast_room(room: Room):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def evaluate_quests(room: Room, player: Player, now: float):
+def evaluate_quests(room: Room, player: Player, now: float) -> bool:
     if room.phase != "playing" or player.caught:
-        return
+        return False
+    completed_any = False
     survive_sec = int(now - room.match_started_at)
     for q in QUEST_DEFINITIONS:
         if q["id"] in player.completed_quests:
@@ -572,6 +573,8 @@ def evaluate_quests(room: Room, player: Player, now: float):
             player.completed_quests.append(q["id"])
             player.points += q["reward"]
             room.add_event(f"🏆 {player.name} ha completato '{q['title']}' (+{q['reward']} pt)!", "quest")
+            completed_any = True
+    return completed_any
 
 
 def record_round_result(room: Room, winner: str):
@@ -729,7 +732,8 @@ async def game_loop():
 
                         # Evaluate time-based quests
                         for p in room.players.values():
-                            evaluate_quests(room, p, now)
+                            if evaluate_quests(room, p, now):
+                                changed = True
 
                         # Optional: spawn golden point drop inside safe zone
                         if room.settings.enable_drops and room.drop is None and now >= room.next_drop_at:
@@ -782,6 +786,8 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 data = json.loads(msg.data)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(data, dict):
+                continue
 
             action = data.get("action")
             try:
@@ -829,6 +835,37 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     current_player = player
                     await send_json(ws, {"type": "joined", "room_code": code, "player_id": player_id})
                     await broadcast_room(room)
+
+                elif action == "leave_room" and current_room and current_player:
+                    left_room = current_room
+                    leaving_player = current_player
+                    was_host = leaving_player.is_host
+                    left_room.players.pop(leaving_player.id, None)
+                    current_room = None
+                    current_player = None
+                    if not left_room.players:
+                        ROOMS.pop(left_room.code, None)
+                    else:
+                        left_room.add_event(f"👋 {leaving_player.name} è uscito dalla stanza.", "info")
+                        if was_host:
+                            connected_players = [p for p in left_room.players.values() if p.connected]
+                            new_host = connected_players[0] if connected_players else next(iter(left_room.players.values()))
+                            new_host.is_host = True
+                            left_room.host_id = new_host.id
+                            left_room.add_event(f"👑 {new_host.name} è ora il nuovo Host!", "info")
+                        if left_room.phase in ("hiding", "playing"):
+                            remaining_seekers = [p for p in left_room.players.values() if p.role == "seeker"]
+                            if not remaining_seekers:
+                                left_room.phase = "ended"
+                                left_room.paused = False
+                                left_room.winner = "hiders"
+                                left_room.end_reason = "I cercatori hanno lasciato la stanza!"
+                                record_round_result(left_room, "hiders")
+                                left_room.add_event("🎉 Cercatori usciti! Vincono i Nascondini!", "win")
+                            else:
+                                check_victory(left_room)
+                        await broadcast_room(left_room)
+                    await send_json(ws, {"type": "left"})
 
                 elif action == "update_settings" and current_room and current_player:
                     if not current_player.is_host or current_room.phase != "lobby":
@@ -940,6 +977,8 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                         continue
                     current_room.phase = "lobby"
                     current_room.current_radius = float(current_room.settings.initial_radius)
+                    current_room.shrink_count = 0
+                    current_room.shrink_warned = False
                     current_room.winner = None
                     current_room.end_reason = ""
                     current_room.drop = None
@@ -950,7 +989,13 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     current_room.paused_at = 0.0
                     for p in current_room.players.values():
                         p.reset_for_match()
-                    current_room.add_event("🔄 Tornati in lobby.", "info")
+                    if data.get("reason") == "close":
+                        current_room.add_event(
+                            f"⏹️ {current_player.name} ha chiuso la partita! Tornati in lobby.",
+                            "warn",
+                        )
+                    else:
+                        current_room.add_event("🔄 Tornati in lobby.", "info")
                     await broadcast_room(current_room)
 
                 elif action == "toggle_pause" and current_room and current_player:
