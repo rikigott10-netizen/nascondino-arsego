@@ -359,6 +359,7 @@ def build_state_for_player(room: Room, viewer: Player) -> dict:
             "lat": lat,
             "lng": lng,
             "accuracy": p.accuracy if (is_self or show_exact) else None,
+            "last_pos_at": p.last_pos_at if (p.last_pos_at > 0 and (show_exact or not p.connected)) else None,
             "pos_mode": pos_mode,
             "ping_age": round(now - p.ping_at) if p.ping_at else None,
             "ping_at": p.ping_at if (show_ping and p.ping_at) else None,
