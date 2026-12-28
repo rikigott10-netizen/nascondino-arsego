@@ -563,6 +563,7 @@ $("btn-create-room").addEventListener("click", () => {
   state.playerName = name;
   safeStorageSet(localStorage, "na_player_name", name);
   $("auth-error").classList.add("hidden");
+  startCompass(true);
   lockAuthButtonsTemporarily();
   connectWS(() => {
     sendWS({ action: "create_room", name, player_id: state.playerId });
@@ -577,6 +578,7 @@ $("btn-join-room").addEventListener("click", () => {
   state.playerName = name;
   safeStorageSet(localStorage, "na_player_name", name);
   $("auth-error").classList.add("hidden");
+  startCompass(true);
   lockAuthButtonsTemporarily();
   connectWS(() => {
     sendWS({ action: "join_room", code, name, player_id: state.playerId });
@@ -938,7 +940,7 @@ function startCompass(fromUserGesture = false) {
           bindCompassListeners();
           showToast("🧭 Bussola in tempo reale attiva!");
           setTimeout(() => {
-            if (!state.lastCompassAt) {
+            if (!state.lastCompassAt && $("game-screen").classList.contains("active")) {
               showToast("⚠️ Nessun dato bussola: controlla Risparmio Energetico o Safari → Movimento.");
             }
           }, 2500);
