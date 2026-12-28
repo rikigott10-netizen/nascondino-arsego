@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b111e" />
+  <title>Nascondino Arsego</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css?v=49" />
+</head>
+<body>
+  <!-- HOME / JOIN SCREEN -->
+  <div id="auth-screen" class="screen active">
+    <div class="auth-card">
+      <div class="brand">
+        <div class="radar-logo">
+          <span class="radar-dot"></span>
+          <span class="radar-ring"></span>
+        </div>
+        <h1>Nascondino Arsego</h1>
+        <p class="subtitle">GPS Live • Zona Dinamica • Quest &amp; Abilità</p>
+      </div>
+
+      <div class="form-group">
+        <label for="player-name">Il tuo Nome</label>
+        <input id="player-name" type="text" maxlength="20" placeholder="Es. Marco" autocomplete="nickname" />
+      </div>
+
+      <button id="btn-create-room" class="btn btn-primary btn-lg">
+        <span>🏠 Crea Nuova Partita</span>
+      </button>
+
+      <div class="divider"><span>oppure entra con gli amici</span></div>
+
+      <div class="join-row">
+        <input id="room-code-input" type="text" maxlength="8" placeholder="CODICE (es. ARS482)" />
+        <button id="btn-join-room" class="btn btn-accent">Entra</button>
+      </div>
+
+      <div id="auth-error" class="error-box hidden"></div>
+
+      <div class="gps-note">
+        <strong>📍 Precisione GPS:</strong> Consenti l'accesso alla posizione quando richiesto. Per giocare all'aperto su telefono serve HTTPS (o localhost).
+      </div>
+    </div>
+  </div>
+
+  <!-- MAIN GAME SCREEN -->
+  <div id="game-screen" class="screen">
+    <!-- Fullscreen Map -->
+    <div id="map"></div>
+    <div id="fog-overlay" class="fog-overlay hidden">
+      <div class="fog-box">
+        <div style="font-size:2.2rem;">🌫️</div>
+        <strong>NEBBIA DI GUERRA</strong>
+        <p class="muted">Segnale disturbato per <span id="fog-timer">15</span>s!</p>
+      </div>
+    </div>
+
+    <!-- Top HUD -->
+    <header class="top-hud">
+      <div class="hud-row">
+        <button id="btn-copy-code" class="pill pill-code" title="Apri QR Code e link d'invito">
+          <span class="code-label">CODICE</span>
+          <strong id="hud-room-code">------</strong>
+          <span class="copy-ico">📲</span>
+        </button>
+
+        <div id="hud-role-badge" class="pill pill-role hider">Nascondino</div>
+
+        <div id="hud-gps-badge" class="pill pill-gps warn" title="Precisione GPS">
+          📍 <span id="gps-acc-text">GPS...</span>
+        </div>
+      </div>
+
+      <div class="hud-row hud-timers">
+        <div class="stat-box">
+          <span class="stat-label" id="phase-label">LOBBY</span>
+          <strong class="stat-val" id="main-timer">--:--</strong>
+        </div>
+        <div class="stat-box">
+          <span class="stat-label">SAFE ZONE</span>
+          <strong class="stat-val"><span id="zone-radius-val">350</span>m</strong>
+        </div>
+        <div class="stat-box">
+          <span class="stat-label">RESTRINGE TRA</span>
+          <strong class="stat-val" id="shrink-timer">--:--</strong>
+        </div>
+        <div class="stat-box highlight">
+          <span class="stat-label">PUNTI / METRI</span>
+          <strong class="stat-val">⚡ <span id="hud-points">0</span> <small>(<span id="hud-steps">0</span>m)</small></strong>
+        </div>
+      </div>
+
+      <div id="pause-banner" class="alert-banner hidden" style="background:rgba(245,158,11,0.94);border:1px solid #fde68a;color:#111827;">
+        ⏸️ PARTITA IN PAUSA
+        <button id="btn-resume-inline" class="btn btn-primary btn-sm hidden" style="margin-left:8px;padding:4px 10px;">▶️ Riprendi</button>
+        <button id="btn-close-match-inline" class="btn btn-danger btn-sm hidden" style="margin-left:6px;padding:4px 10px;">⏹️ Chiudi</button>
+      </div>
+
+      <div id="out-of-zone-banner" class="alert-banner danger hidden">
+        🚨 SEI FUORI DALLA SAFE ZONE! I cercatori vedono la tua posizione esatta!
+      </div>
+
+      <button id="btn-enable-compass" class="effect-pill hidden" style="align-self:center;background:rgba(14,165,233,0.94);border:1px solid #bae6fd;color:#fff;cursor:pointer;animation:pulseBg 1.2s infinite alternate;">
+        🧭 Tocca qui per attivare la bussola
+      </button>
+
+      <div id="safe-compass" class="effect-pill hidden" style="align-self:center;background:rgba(15,23,42,0.92);border-color:#60a5fa;"></div>
+      <div id="proximity-alert" class="alert-banner danger hidden" style="background:rgba(185,28,28,0.92);"></div>
+
+      <div id="active-effects-bar" class="effects-bar hidden"></div>
+    </header>
+
+    <!-- Map Floating Controls -->
+    <div class="map-controls">
+      <button id="btn-pocket-mode" class="fab" title="Modalità Tasca (schermo nero + GPS attivo)">🕶️</button>
+      <button id="btn-reset-north" class="fab" title="Riporta la mappa verso Nord">🧭</button>
+      <button id="btn-toggle-sound" class="fab" title="Suoni e vibrazione">🔊</button>
+      <button id="btn-center-me" class="fab" title="Centra sulla mia posizione">🎯</button>
+      <button id="btn-center-arsego" class="fab" title="Centra su Arsego">🏘️</button>
+      <button id="btn-toggle-sat" class="fab" title="Cambia Satellite / Mappa">🛰️</button>
+    </div>
+
+    <!-- Lobby Quick Start Bar (when in lobby) -->
+    <div id="lobby-bar" class="lobby-bar hidden">
+      <div id="lobby-host-controls" class="hidden">
+        <p class="lobby-hint">Trascina il marker blu o usa <strong>Zona &amp; Regole</strong> per regolare la zona di gioco.</p>
+        <div class="lobby-actions">
+          <button id="btn-randomize-roles" class="btn btn-secondary btn-sm">🎲 Sorteggia Cercatore</button>
+          <button id="btn-start-game" class="btn btn-primary btn-sm">🚀 Avvia Partita</button>
+          <button id="btn-leave-lobby-host" class="btn btn-danger btn-sm">🚪 Esci</button>
+        </div>
+      </div>
+      <div id="lobby-guest-msg" class="hidden">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span>⏳ In attesa che l'host avvii la partita...</span>
+          <button id="btn-leave-lobby-guest" class="btn btn-danger btn-sm" style="flex-shrink:0;">🚪 Esci</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Floating button to restore end banner while inspecting replay trails -->
+    <button id="btn-show-end-banner" class="btn btn-primary btn-sm hidden" style="position:absolute;top:148px;left:50%;transform:translateX(-50%);z-index:660;">
+      🏆 Torna al Podio
+    </button>
+
+    <!-- End Game Banner -->
+    <div id="end-banner" class="end-banner hidden">
+      <h2 id="end-title">Fine Partita!</h2>
+      <p id="end-reason"></p>
+      <div id="end-stats" class="hidden" style="text-align:left;margin-bottom:14px;max-height:220px;overflow-y:auto;"></div>
+      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+        <button id="btn-toggle-trails" class="btn btn-secondary hidden">🎬 Vedi Percorsi</button>
+        <button id="btn-back-lobby" class="btn btn-primary hidden">🔄 Torna in Lobby</button>
+      </div>
+    </div>
+
+    <!-- Slide-up Drawers -->
+    <section id="drawer" class="drawer hidden">
+      <div class="drawer-header">
+        <h3 id="drawer-title">Pannello</h3>
+        <button id="btn-close-drawer" class="btn-icon">✕</button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </section>
+
+    <!-- Bottom Navigation -->
+    <nav class="bottom-nav">
+      <button class="nav-btn active" data-tab="map">
+        <span class="nav-ico">🗺️</span>
+        <span>Mappa</span>
+      </button>
+      <button class="nav-btn" data-tab="abilities">
+        <span class="nav-ico">⚡</span>
+        <span>Abilità</span>
+      </button>
+      <button class="nav-btn" data-tab="players">
+        <span class="nav-ico">👥</span>
+        <span>Giocatori</span>
+      </button>
+      <button class="nav-btn" data-tab="settings">
+        <span class="nav-ico">⚙️</span>
+        <span>Zona &amp; Regole</span>
+      </button>
+      <button class="nav-btn" data-tab="events">
+        <span class="nav-ico">📜</span>
+        <span>Eventi</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Target Picker Modal (for Reveal / Siren Abilities) -->
+  <div id="target-modal" class="modal hidden">
+    <div class="modal-card">
+      <h3 id="target-modal-title">🎯 Scegli chi rivelare</h3>
+      <p id="target-modal-desc" class="muted">La posizione esatta del giocatore scelto sarà visibile a tutti i cercatori per 20 secondi!</p>
+      <div id="target-list" class="target-list"></div>
+      <button id="btn-cancel-target" class="btn btn-secondary">Annulla</button>
+    </div>
+  </div>
+
+  <!-- Pocket Mode Overlay (pure OLED black, keeps GPS live, blocks accidental taps) -->
+  <div id="pocket-overlay" class="pocket-overlay hidden">
+    <div class="pocket-info">
+      <div class="pocket-status" id="pocket-status">🕶️ Modalità Tasca • GPS Live</div>
+      <div class="pocket-status" id="pocket-timer-label" style="margin-top:16px;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.08em;">TEMPO PARTITA</div>
+      <div class="pocket-timer" id="pocket-timer">--:--</div>
+      <div class="pocket-warn hidden" id="pocket-warn">🚨 FUORI DALLA SAFE ZONE!</div>
+    </div>
+    <div class="slide-track" id="pocket-slide-track">
+      <span class="slide-label">Scorri per sbloccare →</span>
+      <div class="slide-thumb" id="pocket-slide-thumb">🔓</div>
+    </div>
+  </div>
+
+  <!-- QR Invite Modal -->
+  <div id="invite-modal" class="modal hidden">
+    <div class="modal-card" style="text-align:center;">
+      <h3>📲 Invita Amici</h3>
+      <div style="font-size:1.55rem;font-weight:800;letter-spacing:0.14em;color:#60a5fa;" id="invite-modal-code">------</div>
+      <div id="invite-qr-container" class="qr-box"></div>
+      <p class="muted">Inquadra il QR Code per entrare subito nella stanza!</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+        <button id="btn-modal-copy-link" class="btn btn-primary btn-sm" style="flex:1;">📋 Copia Link</button>
+        <button id="btn-modal-share-link" class="btn btn-accent btn-sm" style="flex:1;">📤 Condividi</button>
+      </div>
+      <button id="btn-close-invite" class="btn btn-secondary">Chiudi</button>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate.js" crossorigin=""></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" crossorigin=""></script>
+  <script src="/static/app.js?v=49"></script>
+</body>
+</html>
