@@ -985,15 +985,20 @@ function renderGameState() {
     roleBadge.className = "pill pill-role hider";
   }
 
-  // Pause banner (with inline Resume button for host)
+  // Pause banner (with inline Resume / Close Match buttons for host)
   const pauseBanner = $("pause-banner");
   const resumeInline = $("btn-resume-inline");
+  const closeMatchInline = $("btn-close-match-inline");
   if (pauseBanner) {
     if (room.paused && (room.phase === "hiding" || room.phase === "playing")) {
       pauseBanner.classList.remove("hidden");
       if (resumeInline) {
         if (self.is_host) resumeInline.classList.remove("hidden");
         else resumeInline.classList.add("hidden");
+      }
+      if (closeMatchInline) {
+        if (self.is_host) closeMatchInline.classList.remove("hidden");
+        else closeMatchInline.classList.add("hidden");
       }
     } else {
       pauseBanner.classList.add("hidden");
@@ -1897,6 +1902,21 @@ function renderDrawerContent(force = false) {
               <button class="btn ${gs.room.paused ? "btn-accent" : "btn-primary"} btn-sm" onclick="togglePause()">
                 ${gs.room.paused ? "Riprendi" : "Pausa"}
               </button>
+            </div>
+            <div class="card card-row">
+              <div>
+                <strong>⏹️ Chiudi Partita</strong>
+                <p class="muted">Chiude il round in corso e riporta tutti nella lobby (stesso codice) per riaprirla quando vuoi.</p>
+              </div>
+              <button class="btn btn-danger btn-sm" onclick="closeMatchToLobby()">Chiudi</button>
+            </div>`
+          : gs.self.is_host && gs.room.phase === "ended"
+          ? `<div class="card card-row">
+              <div>
+                <strong>🔄 Riapri in Lobby</strong>
+                <p class="muted">Riporta tutti nella stessa stanza per avviare subito una nuova partita.</p>
+              </div>
+              <button class="btn btn-primary btn-sm" onclick="closeMatchToLobby()">Riapri</button>
             </div>`
           : ""
       }
@@ -2163,9 +2183,25 @@ window.togglePause = () => {
   sendWS({ action: "toggle_pause" });
 };
 
+window.closeMatchToLobby = () => {
+  const phase = state.gameState?.room?.phase;
+  if (phase === "hiding" || phase === "playing") {
+    if (!confirm("Vuoi chiudere la partita in corso e tornare tutti in lobby? Potrai riaprirla subito con lo stesso codice.")) return;
+    sendWS({ action: "reset_lobby", reason: "close" });
+    showToast("⏹️ Partita chiusa! Tornati in lobby.");
+  } else {
+    sendWS({ action: "reset_lobby" });
+  }
+};
+
 const resumeInlineBtn = $("btn-resume-inline");
 if (resumeInlineBtn) {
   resumeInlineBtn.addEventListener("click", () => sendWS({ action: "toggle_pause" }));
+}
+
+const closeMatchInlineBtn = $("btn-close-match-inline");
+if (closeMatchInlineBtn) {
+  closeMatchInlineBtn.addEventListener("click", () => window.closeMatchToLobby());
 }
 
 // Replay Trails on End Game
