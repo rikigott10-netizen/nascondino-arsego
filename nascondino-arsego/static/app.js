@@ -1081,9 +1081,9 @@ function processLocationFix(lat, lng, accuracy) {
   }
 }
 
-// Heartbeat location sync every 4s
+// Heartbeat location sync every 4s (only while inside a room)
 setInterval(() => {
-  if (state.smoothedLat !== null && state.ws && state.ws.readyState === WebSocket.OPEN) {
+  if (state.roomCode && state.smoothedLat !== null && state.ws && state.ws.readyState === WebSocket.OPEN) {
     sendWS({
       action: "update_location",
       lat: state.smoothedLat,
@@ -1862,7 +1862,7 @@ function renderDrawerContent(force = false) {
   // Never wipe the settings form while the user is typing or viewing search results
   if (state.activeTab === "settings") {
     const s = gs.room.settings;
-    const key = `${gs.room.phase}-${gs.self.is_host}-${gs.room.paused}-${s.movement_mode}-${s.initial_radius}-${s.min_radius}-${s.enable_flash_quests}-${s.enable_quick_chat}-${s.enable_drops}`;
+    const key = `${gs.room.phase}-${gs.self.is_host}-${gs.room.paused}-${s.movement_mode}-${s.initial_radius}-${s.min_radius}-${s.match_duration_min}-${s.hide_time_sec}-${s.shrink_interval_min}-${s.ping_interval_sec}-${s.enable_flash_quests}-${s.enable_quick_chat}-${s.enable_drops}`;
     const alreadyBuilt = state.renderedTab === "settings" && state.renderedSettingsKey === key && $("place-search-input");
     if (!force && alreadyBuilt) {
       return;
