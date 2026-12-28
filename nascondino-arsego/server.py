@@ -265,6 +265,7 @@ class Room:
     # Pause state
     paused: bool = False
     paused_at: float = 0.0
+    created_at: float = field(default_factory=time.time)
     # Room afternoon win history (persists across reset_lobby!)
     rounds_played: int = 0
     hider_wins: int = 0
@@ -636,7 +637,7 @@ async def game_loop():
         for code in list(ROOMS.keys()):
             rm = ROOMS[code]
             if not any(p.connected for p in rm.players.values()):
-                last_act = max([p.last_pos_at for p in rm.players.values()] + [rm.phase_started_at, rm.match_started_at, 0.0])
+                last_act = max([p.last_pos_at for p in rm.players.values()] + [rm.phase_started_at, rm.match_started_at, rm.created_at])
                 if last_act > 0 and (now - last_act) > 7200:
                     ROOMS.pop(code, None)
         for room in list(ROOMS.values()):
@@ -1051,6 +1052,8 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                                 p.ping_at += delta
                             if p.anchor_at > 0:
                                 p.anchor_at += delta
+                            if p.connected and p.last_pos_at > 0:
+                                p.last_pos_at = min(now, p.last_pos_at + delta)
                             for k in list(p.cooldowns.keys()):
                                 p.cooldowns[k] += delta
                         current_room.add_event(f"▶️ Partita RIPRESA da {current_player.name}!", "alert")
