@@ -295,23 +295,20 @@ input:focus {
 .heading-cone {
   width: 150px;
   height: 150px;
-  border-radius: 50%;
   pointer-events: none !important;
-  background: conic-gradient(
-    from -28deg,
-    rgba(56, 189, 248, 0.25) 0deg,
-    rgba(56, 189, 248, 0.88) 14deg,
-    rgba(255, 255, 255, 0.92) 28deg,
-    rgba(56, 189, 248, 0.88) 42deg,
-    rgba(56, 189, 248, 0.25) 56deg,
-    transparent 56deg
-  );
-  -webkit-mask-image: radial-gradient(circle, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.92) 18%, rgba(0, 0, 0, 0.6) 48%, rgba(0, 0, 0, 0) 70%);
-  mask-image: radial-gradient(circle, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.92) 18%, rgba(0, 0, 0, 0.6) 48%, rgba(0, 0, 0, 0) 70%);
   transform-origin: center center;
   transform: translate(-50%, -50%) rotate(0deg);
-  filter: drop-shadow(0 0 5px rgba(56, 189, 248, 0.8));
-  will-change: transform;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.heading-cone svg {
+  width: 150px;
+  height: 150px;
+  display: block;
+  overflow: visible;
+  pointer-events: none !important;
 }
 
 /* TOP HUD */

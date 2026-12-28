@@ -55,6 +55,9 @@ const state = {
   headingRafPending: false,
   headingDeg: null,
   hasAbsoluteHeading: false,
+  lastCompassAt: 0,
+  compassFallbackTimer: null,
+  allowRelativeCompass: false,
   compassStarted: false,
   compassNeedsIosPrompt: false,
   compassPromptBusy: false,
@@ -729,13 +732,6 @@ function initMap() {
   map.on("rotate", () => updateHeadingCone(false));
   map.on("zoomanim", (e) => syncAllGeoCircles(e.zoom, true));
 
-  // iOS 13+: trigger compass permission on first direct tap on the map too
-  map.getContainer().addEventListener("click", () => {
-    if (state.compassNeedsIosPrompt && !state.compassStarted) {
-      startCompass(true);
-    }
-  });
-
   state.zoneCenterMarker = L.marker(ARSEGO_COORDS, {
     draggable: true,
     icon: L.divIcon({
@@ -762,6 +758,51 @@ function getScreenOrientationDeg() {
   return typeof window.orientation === "number" ? window.orientation : 0;
 }
 
+// Build crisp WebKit-safe inline SVG heading beam (pointing straight North at 0deg)
+const HEADING_CONE_SVG = `<svg viewBox="-75 -75 150 150" width="150" height="150" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <radialGradient id="hcGrad" cx="0" cy="0" r="68" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="22%" stop-color="#38bdf8" stop-opacity="0.9"/>
+      <stop offset="62%" stop-color="#38bdf8" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <path d="M 0 0 L -31.9 -60.1 A 68 68 0 0 1 31.9 -60.1 Z" fill="url(#hcGrad)"/>
+  <line x1="0" y1="-8" x2="0" y2="-56" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-opacity="0.72"/>
+</svg>`;
+
+// Exact W3C 3D rotation matrix compass heading (works flat, tilted, upright, portrait & landscape!)
+function computeHeadingFromEuler(alphaDeg, betaDeg, gammaDeg, screenAngleDeg) {
+  if (!Number.isFinite(alphaDeg) || !Number.isFinite(betaDeg) || !Number.isFinite(gammaDeg)) {
+    return null;
+  }
+  const toRad = Math.PI / 180;
+  const a = alphaDeg * toRad;
+  const b = betaDeg * toRad;
+  const g = gammaDeg * toRad;
+  const sa = (screenAngleDeg || 0) * toRad;
+  const cA = Math.cos(a), sA = Math.sin(a);
+  const cB = Math.cos(b), sB = Math.sin(b);
+  const cG = Math.cos(g), sG = Math.sin(g);
+  const ux = Math.sin(sa), uy = Math.cos(sa);
+
+  // Screen-top edge vector in horizontal world plane (East=tx, North=ty)
+  const tx = ux * (cA * cG - sA * sB * sG) + uy * (-sA * cB);
+  const ty = ux * (sA * cG + cA * sB * sG) + uy * (cA * cB);
+  let hx, hy;
+  if (Math.hypot(tx, ty) >= 0.35) {
+    hx = tx;
+    hy = ty;
+  } else {
+    // Phone held upright vertically -> use back camera (-Z) facing forward
+    hx = -cA * sG - sA * sB * cG;
+    hy = -sA * sG + cA * sB * cG;
+  }
+  if (Math.hypot(hx, hy) < 0.15) return null;
+  return ((Math.atan2(hx, hy) * 180) / Math.PI + 360) % 360;
+}
+
 function scheduleHeadingConePaint() {
   if (state.headingRafPending) return;
   state.headingRafPending = true;
@@ -771,9 +812,13 @@ function scheduleHeadingConePaint() {
   });
 }
 
-function applyHeadingSample(rawDeg) {
+function applyHeadingSample(rawDeg, fromCompass = false) {
   if (!Number.isFinite(rawDeg)) return;
   const norm = ((rawDeg % 360) + 360) % 360;
+  if (fromCompass) {
+    state.lastCompassAt = Date.now();
+    $("btn-enable-compass")?.classList.add("hidden");
+  }
   if (state.headingDeg === null) {
     state.headingDeg = norm;
   } else {
@@ -781,11 +826,9 @@ function applyHeadingSample(rawDeg) {
     let diff = norm - state.headingDeg;
     if (diff > 180) diff -= 360;
     if (diff < -180) diff += 360;
-    const absDiff = Math.abs(diff);
-    if (absDiff < 0.35) return;
-    // Real-time response: snap 1:1 on turns >= 15°, crisp 0.75 smoothing on tiny jitter
-    const factor = absDiff >= 15 ? 1.0 : 0.75;
-    state.headingDeg = ((state.headingDeg + diff * factor) % 360 + 360) % 360;
+    if (Math.abs(diff) < 0.5) return;
+    // Silky-smooth real-time EMA: 90% converged in ~4 frames (~65ms), kills magnetic spikes
+    state.headingDeg = ((state.headingDeg + diff * 0.45) % 360 + 360) % 360;
   }
   scheduleHeadingConePaint();
 }
@@ -804,7 +847,7 @@ function updateHeadingCone(moveMarker = false) {
       zIndexOffset: -500,
       icon: L.divIcon({
         className: "heading-cone-marker",
-        html: `<div class="heading-cone" style="transform:translate(-50%,-50%) rotate(${screenDeg.toFixed(1)}deg);"></div>`,
+        html: `<div class="heading-cone" style="transform:translate(-50%,-50%) rotate(${screenDeg.toFixed(1)}deg);">${HEADING_CONE_SVG}</div>`,
         iconSize: [0, 0],
         iconAnchor: [0, 0],
       }),
@@ -828,26 +871,32 @@ function updateHeadingCone(moveMarker = false) {
 function handleDeviceOrientation(ev) {
   let heading = null;
   if (typeof ev.webkitCompassHeading === "number" && Number.isFinite(ev.webkitCompassHeading)) {
-    // iOS Safari true/magnetic compass heading (clockwise from North)
-    if (!state.hasAbsoluteHeading) {
-      state.hasAbsoluteHeading = true;
-      state.headingDeg = null;
-    }
-    heading = ev.webkitCompassHeading;
-  } else if (typeof ev.alpha === "number" && Number.isFinite(ev.alpha)) {
-    // Android Chrome / Firefox (prefer true North absolute orientation + screen rotation angle)
-    const screenAngle = getScreenOrientationDeg();
-    if (ev.type === "deviceorientationabsolute" || ev.absolute === true) {
+    // iOS Safari true/magnetic compass heading (filter invalid -1 uncalibrated readings)
+    if (ev.webkitCompassHeading >= 0 && ev.webkitCompassHeading <= 360) {
       if (!state.hasAbsoluteHeading) {
         state.hasAbsoluteHeading = true;
         state.headingDeg = null;
       }
-      heading = (360 - ev.alpha + screenAngle) % 360;
-    } else if (!state.hasAbsoluteHeading && !("ondeviceorientationabsolute" in window)) {
-      heading = (360 - ev.alpha + screenAngle) % 360;
+      heading = ev.webkitCompassHeading;
+    }
+  } else if (typeof ev.alpha === "number" && Number.isFinite(ev.alpha)) {
+    const isAbs = ev.type === "deviceorientationabsolute" || ev.absolute === true;
+    if (isAbs || (!state.hasAbsoluteHeading && state.allowRelativeCompass)) {
+      if (isAbs && !state.hasAbsoluteHeading) {
+        state.hasAbsoluteHeading = true;
+        state.headingDeg = null;
+        clearTimeout(state.compassFallbackTimer);
+      }
+      const computed = computeHeadingFromEuler(
+        ev.alpha,
+        typeof ev.beta === "number" ? ev.beta : 0,
+        typeof ev.gamma === "number" ? ev.gamma : 0,
+        getScreenOrientationDeg()
+      );
+      if (computed !== null) heading = computed;
     }
   }
-  if (heading !== null) applyHeadingSample(heading);
+  if (heading !== null) applyHeadingSample(heading, true);
 }
 
 function bindCompassListeners() {
@@ -855,6 +904,15 @@ function bindCompassListeners() {
   state.compassStarted = true;
   if ("ondeviceorientationabsolute" in window) {
     window.addEventListener("deviceorientationabsolute", handleDeviceOrientation, true);
+    // Fallback to relative orientation only if device never emits absolute readings after 1.5s
+    clearTimeout(state.compassFallbackTimer);
+    state.compassFallbackTimer = setTimeout(() => {
+      if (!state.hasAbsoluteHeading) {
+        state.allowRelativeCompass = true;
+      }
+    }, 1500);
+  } else {
+    state.allowRelativeCompass = true;
   }
   window.addEventListener("deviceorientation", handleDeviceOrientation, true);
 }
@@ -863,30 +921,46 @@ function startCompass(fromUserGesture = false) {
   if (state.compassStarted || state.compassPromptBusy) return;
   if (typeof DeviceOrientationEvent === "undefined") return;
 
+  const btn = $("btn-enable-compass");
   if (typeof DeviceOrientationEvent.requestPermission === "function") {
-    // iOS 13+ requires calling requestPermission() inside a direct tap handler
+    // iOS 13+ requires calling requestPermission() inside a direct HTML button click handler
     if (!fromUserGesture) {
-      if (!state.compassNeedsIosPrompt) {
-        state.compassNeedsIosPrompt = true;
-        setTimeout(() => showToast("🧭 Tocca la mappa (o 🧭/🎯) per attivare la bussola in tempo reale!"), 1200);
-      }
+      state.compassNeedsIosPrompt = true;
+      btn?.classList.remove("hidden");
       return;
     }
     state.compassPromptBusy = true;
     DeviceOrientationEvent.requestPermission()
       .then((res) => {
-        state.compassNeedsIosPrompt = false;
         if (res === "granted") {
+          state.compassNeedsIosPrompt = false;
+          btn?.classList.add("hidden");
           bindCompassListeners();
           showToast("🧭 Bussola in tempo reale attiva!");
+          setTimeout(() => {
+            if (!state.lastCompassAt) {
+              showToast("⚠️ Nessun dato bussola: controlla Risparmio Energetico o Safari → Movimento.");
+            }
+          }, 2500);
+        } else {
+          state.compassNeedsIosPrompt = true;
+          if (btn) {
+            btn.textContent = "🧭 Bussola bloccata (tocca per info)";
+            btn.classList.remove("hidden");
+          }
+          showToast("⚠️ Consenti 'Movimento e orientamento' nelle impostazioni Safari per la bussola!");
         }
       })
-      .catch(() => {})
+      .catch(() => {
+        state.compassNeedsIosPrompt = true;
+        btn?.classList.remove("hidden");
+      })
       .finally(() => {
         state.compassPromptBusy = false;
       });
   } else {
     // Android / Desktop browsers that do not require permission prompt
+    btn?.classList.add("hidden");
     bindCompassListeners();
   }
 }
@@ -904,9 +978,16 @@ function startGPS() {
     (pos) => {
       const { latitude, longitude, accuracy, heading, speed } = pos.coords;
       processLocationFix(latitude, longitude, accuracy);
-      // Fallback GPS heading while walking if compass hasn't reported yet
-      if (!state.hasAbsoluteHeading && typeof heading === "number" && Number.isFinite(heading) && (speed || 0) > 0.5) {
-        applyHeadingSample(heading);
+      // Fallback GPS heading ONLY if moving briskly outdoors with good GPS and no recent compass data
+      const compassStale = Date.now() - state.lastCompassAt > 3000;
+      if (
+        compassStale &&
+        typeof heading === "number" &&
+        Number.isFinite(heading) &&
+        (speed || 0) >= 1.2 &&
+        (accuracy || 999) <= 20
+      ) {
+        applyHeadingSample(heading, false);
       }
     },
     (err) => {
@@ -1556,13 +1637,24 @@ if (pocketBtn && pocketOverlay && pocketTrack && pocketThumb) {
   window.addEventListener("mouseup", endSlide);
 }
 
+const enableCompassBtn = $("btn-enable-compass");
+if (enableCompassBtn) {
+  enableCompassBtn.addEventListener("click", () => startCompass(true));
+}
+
 const resetNorthBtn = $("btn-reset-north");
 if (resetNorthBtn) {
   resetNorthBtn.addEventListener("click", () => {
     startCompass(true);
     if (state.map && typeof state.map.setBearing === "function") {
       state.map.setBearing(0);
-      showToast("🧭 Mappa riportata a Nord!");
+      const degInfo =
+        state.lastCompassAt && state.headingDeg !== null
+          ? ` (bussola: ${Math.round(state.headingDeg)}°)`
+          : state.compassStarted
+          ? " (in attesa bussola...)"
+          : "";
+      showToast(`🧭 Mappa riportata a Nord!${degInfo}`);
     }
   });
 }

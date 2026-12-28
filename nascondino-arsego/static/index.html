@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=41" />
+  <link rel="stylesheet" href="/static/style.css?v=42" />
 </head>
 <body>
   <!-- HOME / JOIN SCREEN -->
@@ -104,6 +104,10 @@
       <div id="out-of-zone-banner" class="alert-banner danger hidden">
         🚨 SEI FUORI DALLA SAFE ZONE! I cercatori vedono la tua posizione esatta!
       </div>
+
+      <button id="btn-enable-compass" class="effect-pill hidden" style="align-self:center;background:rgba(14,165,233,0.94);border:1px solid #bae6fd;color:#fff;cursor:pointer;animation:pulseBg 1.2s infinite alternate;">
+        🧭 Tocca qui per attivare la bussola
+      </button>
 
       <div id="safe-compass" class="effect-pill hidden" style="align-self:center;background:rgba(15,23,42,0.92);border-color:#60a5fa;"></div>
       <div id="proximity-alert" class="alert-banner danger hidden" style="background:rgba(185,28,28,0.92);"></div>
@@ -218,6 +222,6 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate.js" crossorigin=""></script>
-  <script src="/static/app.js?v=41"></script>
+  <script src="/static/app.js?v=42"></script>
 </body>
 </html>
